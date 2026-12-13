@@ -1,6 +1,8 @@
 //! Running Duels inside ocgcore. All FFI lives in `ffi_duel`; this module is safe code.
 
+pub mod decision;
 mod ffi_duel;
+mod reader;
 
 use crate::data::cards::CardDb;
 use crate::data::deck::{Deck, ScriptDir};

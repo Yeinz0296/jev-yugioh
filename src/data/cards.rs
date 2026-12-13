@@ -108,6 +108,11 @@ impl CardDb {
         self.cards.get(&id)
     }
 
+    /// Every card, in no particular order.
+    pub fn iter(&self) -> impl Iterator<Item = &Card> {
+        self.cards.values()
+    }
+
     pub fn len(&self) -> usize {
         self.cards.len()
     }

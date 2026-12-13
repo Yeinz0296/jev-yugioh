@@ -2,6 +2,7 @@
 //! the invariant it relies on.
 #![allow(unsafe_code)]
 
+use super::decision::decision_message_name;
 use super::{split_messages, DuelSetup, RawMessage};
 use crate::data::cards::{CardDb, CardId};
 use crate::data::deck::ScriptDir;
@@ -12,7 +13,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 const STARTING_LP: u32 = 8000;
 const STARTING_DRAW: u32 = 5;
@@ -208,7 +212,9 @@ impl<'a> EngineDuel<'a> {
         loop {
             // SAFETY: `self.duel` is live; `&mut self` rules out concurrent calls.
             let status = unsafe { sys::OCG_DuelProcess(self.duel.as_ptr()) } as sys::OCG_DuelStatus;
-            out.extend(split_messages(&self.message_buffer())?);
+            let msgs = split_messages(&self.message_buffer())?;
+            capture(&msgs);
+            out.extend(msgs);
             match status {
                 sys::OCG_DuelStatus_OCG_DUEL_STATUS_CONTINUE => continue,
                 sys::OCG_DuelStatus_OCG_DUEL_STATUS_AWAITING => break,
@@ -263,6 +269,45 @@ impl Drop for EngineDuel<'_> {
         // exactly once, here. `self.ctx` is freed only after this body, so
         // callbacks fired during destruction still see a live payload.
         unsafe { sys::OCG_DestroyDuel(self.duel.as_ptr()) };
+    }
+}
+
+/// When `YGO_CAPTURE=dir` is set, writes every decision message (its id byte
+/// then its body) to `dir/<name>_<n>.bin`, never overwriting a file. For
+/// collecting test fixtures; does nothing when the variable is unset.
+fn capture(msgs: &[RawMessage]) {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let Some(dir) = DIR.get_or_init(|| std::env::var_os("YGO_CAPTURE").map(PathBuf::from)) else {
+        return;
+    };
+    for msg in msgs {
+        let Some(name) = decision_message_name(msg.kind) else {
+            continue;
+        };
+        let mut bytes = vec![msg.kind];
+        bytes.extend_from_slice(&msg.body);
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("{name}_{n}.bin"));
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path);
+            match file {
+                Ok(mut f) => {
+                    if let Err(e) = std::io::Write::write_all(&mut f, &bytes) {
+                        eprintln!("YGO_CAPTURE: writing {}: {e}", path.display());
+                    }
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    eprintln!("YGO_CAPTURE: creating {}: {e}", path.display());
+                    break;
+                }
+            }
+        }
     }
 }
 
