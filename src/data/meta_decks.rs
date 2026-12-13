@@ -39,10 +39,8 @@ struct RawRecord {
     deck_name: String,
     #[serde(default)]
     deck_description: Option<String>,
-    #[serde(default)]
-    main_deck: Option<String>,
-    #[serde(default)]
-    extra_deck: Option<String>,
+    main_deck: String,
+    extra_deck: String,
     #[serde(default)]
     side_deck: Option<String>,
     #[serde(default, rename = "tournamentName")]
@@ -82,8 +80,8 @@ fn convert(r: RawRecord) -> Result<MetaDeck> {
         player_count: r.tournament_player_count,
         date: r.deck_description.as_deref().and_then(parse_date),
         deck: Deck {
-            main: parse_ids(r.main_deck.as_deref())?,
-            extra: parse_ids(r.extra_deck.as_deref())?,
+            main: parse_ids(Some(&r.main_deck))?,
+            extra: parse_ids(Some(&r.extra_deck))?,
             side: parse_ids(r.side_deck.as_deref())?,
         },
     })
@@ -151,16 +149,22 @@ pub fn scrape(data_dir: &Path, refresh: bool) -> Result<ScrapeReport> {
         if decks.is_empty() {
             break;
         }
-        if fetched {
-            write_atomic(&cache, body.as_bytes())?;
-        }
-        report.pages += 1;
-        offset += decks.len();
+        let before = all.len();
+        let count = decks.len();
         for d in decks {
             if seen.insert(d.deck_num) {
                 all.push(d);
             }
         }
+        if all.len() == before {
+            report.bad_pages.push((offset, "no new records (endpoint may ignore offset)".to_string()));
+            break;
+        }
+        if fetched {
+            write_atomic(&cache, body.as_bytes())?;
+        }
+        report.pages += 1;
+        offset += count;
     }
 
     let mut out = String::new();
