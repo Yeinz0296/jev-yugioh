@@ -1,0 +1,65 @@
+# Yu-Gi-Oh Algo
+
+A deck builder and duel simulator: it grows **Builds** around a player's **Core Cards**, then pits them against a **Gauntlet** of **Meta Decks** to measure and improve them.
+
+## Language
+
+### Decks
+
+**Format**:
+The card pool and banlist every deck must be legal in. Currently: TCG with the current banlist.
+_Avoid_: Ruleset, region
+
+**Core Cards**:
+The cards a player insists on keeping; every **Build** must contain them.
+_Avoid_: Seed cards, must-runs, key cards
+
+**Build**:
+One complete, **Format**-legal deck (main + extra) produced around a set of **Core Cards**.
+_Avoid_: Version, variant, list
+
+**Meta Deck**:
+A deck list taken from real tournament play, used as an opponent and as evidence of which cards go together.
+_Avoid_: Tournament deck, top deck
+
+**Gauntlet**:
+The set of **Meta Decks** a **Build** is tested against: by default the top archetypes from recent tournaments that are legal in the current **Format**, which the player can add to or remove from.
+_Avoid_: Test suite, meta set, pool
+
+### Play
+
+**Duel**:
+One game of Yu-Gi-Oh between two decks, ending in a win, loss or draw.
+_Avoid_: Game, match, run
+
+**Pilot**:
+Whatever makes the in-duel decisions for one side of a **Duel**. A **Build**'s win rate is only measured in **Duels** where both sides have the same **Pilot**.
+_Avoid_: Player, bot, agent, AI
+
+**Pilot Profile**:
+The settings chosen before a run for how a **Pilot** plays: how often it takes a less likely move (**Temperature**) and what it is allowed to remember (**Memory**). A **Sharp** profile has both at zero; a **Casual** profile does not.
+_Avoid_: Difficulty, skill level, persona
+
+**Build Score**:
+A **Build**'s win rate across its **Gauntlet** when played with a **Sharp** **Pilot Profile**; the number the deck search maximises.
+_Avoid_: Rating, fitness, strength
+
+**Forgiveness**:
+How much a **Build**'s win rate drops when played with a **Casual** **Pilot Profile** instead of a **Sharp** one.
+_Avoid_: Difficulty, skill floor
+
+**Candidate Pool**:
+The cards the deck search may add around the **Core Cards**; only cards the duel engine can actually play are eligible.
+_Avoid_: Card pool, options
+
+**Screening**:
+The cheap first pass of the deck search, where a fast **Pilot** weeds out weak **Builds** before the finalists are played by Jev.
+_Avoid_: Pre-filter, tier 1
+
+**Matchup**:
+A **Build** against one **Meta Deck**, played out as a series of **Duels** split evenly between going first and going second.
+_Avoid_: Pairing, series
+
+**Match**:
+A best-of-3 set of **Duels** with side decking between games, as in real tournaments. Not simulated yet.
+_Avoid_: Bo3, set
