@@ -1,0 +1,6 @@
+[submodule "vendor/ygopro-core"]
+	path = vendor/ygopro-core
+	url = https://github.com/edo9300/ygopro-core
+[submodule "vendor/CardScripts"]
+	path = vendor/CardScripts
+	url = https://github.com/ProjectIgnis/CardScripts
