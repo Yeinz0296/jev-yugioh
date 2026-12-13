@@ -170,3 +170,18 @@ fn alt_art_uses_original_script() {
     let deck = Deck { main: ids(&[150]), extra: vec![], side: vec![] };
     assert!(deck.check(&e.db, &e.banlist, &e.scripts).contains(&DeckProblem::NoScript(CardId(150))));
 }
+
+#[test]
+fn side_deck_is_not_checked_for_playability() {
+    let e = env(&[]);
+    let deck = Deck { main: ids(&[100]), extra: vec![], side: ids(&[101, 999]) };
+    assert!(deck.check_playable(&e.db, &e.scripts).is_empty());
+    let problems = deck.check(&e.db, &e.banlist, &e.scripts);
+    assert!(problems.contains(&DeckProblem::NoScript(CardId(101))));
+    assert!(problems.contains(&DeckProblem::UnknownCard(CardId(999))));
+    // Main and extra cards are still checked.
+    let deck = Deck { main: ids(&[101]), extra: ids(&[999]), side: vec![] };
+    let problems = deck.check_playable(&e.db, &e.scripts);
+    assert!(problems.contains(&DeckProblem::NoScript(CardId(101))));
+    assert!(problems.contains(&DeckProblem::UnknownCard(CardId(999))));
+}

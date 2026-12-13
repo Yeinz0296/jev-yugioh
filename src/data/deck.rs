@@ -67,6 +67,28 @@ fn script_id(card: &Card) -> CardId {
     }
 }
 
+/// `UnknownCard` and `NoScript` problems for `ids`, each id at most once.
+fn playability_problems<'a>(
+    ids: impl Iterator<Item = &'a CardId>,
+    db: &CardDb,
+    scripts: &ScriptDir,
+) -> Vec<DeckProblem> {
+    let mut problems = Vec::new();
+    for &id in ids {
+        let problem = match db.get(id) {
+            None => DeckProblem::UnknownCard(id),
+            Some(card) if needs_script(card) && !scripts.has_script(script_id(card)) => {
+                DeckProblem::NoScript(id)
+            }
+            Some(_) => continue,
+        };
+        if !problems.contains(&problem) {
+            problems.push(problem);
+        }
+    }
+    problems
+}
+
 impl Deck {
     pub fn from_ydk(text: &str) -> Result<Deck> {
         let mut deck = Deck::default();
@@ -113,24 +135,12 @@ impl Deck {
         out
     }
 
-    /// Checks that the engine can run every card: each id exists in `db`
-    /// and has a script when it needs one. Returns only `UnknownCard` and
-    /// `NoScript` problems, each id at most once.
+    /// Checks that the engine can run every card it loads (main and extra;
+    /// the side deck never enters a Duel): each id exists in `db` and has a
+    /// script when it needs one. Returns only `UnknownCard` and `NoScript`
+    /// problems, each id at most once.
     pub fn check_playable(&self, db: &CardDb, scripts: &ScriptDir) -> Vec<DeckProblem> {
-        let mut problems = Vec::new();
-        for &id in self.main.iter().chain(&self.extra).chain(&self.side) {
-            let problem = match db.get(id) {
-                None => DeckProblem::UnknownCard(id),
-                Some(card) if needs_script(card) && !scripts.has_script(script_id(card)) => {
-                    DeckProblem::NoScript(id)
-                }
-                Some(_) => continue,
-            };
-            if !problems.contains(&problem) {
-                problems.push(problem);
-            }
-        }
-        problems
+        playability_problems(self.main.iter().chain(&self.extra), db, scripts)
     }
 
     /// Checks the Deck against TCG construction rules. Empty means legal.
@@ -144,7 +154,8 @@ impl Deck {
         if self.extra.len() > EXTRA_MAX {
             problems.push(DeckProblem::ExtraSize(self.extra.len()));
         }
-        problems.extend(self.check_playable(db, scripts));
+        let every_card = self.main.iter().chain(&self.extra).chain(&self.side);
+        problems.extend(playability_problems(every_card, db, scripts));
 
         // (id, section): 0 main, 1 extra, 2 side
         let all = self
