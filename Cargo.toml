@@ -20,9 +20,12 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 rand_chacha = "0.9"
 ocg-sys = { version = "0.1.0", path = "ocg-sys" }
+clap = { version = "4", features = ["derive"] }
 
 [dev-dependencies]
 tempfile = "3"
+assert_cmd = "2"
+predicates = "3"
 
 [workspace]
 members = [".", "ocg-sys"]

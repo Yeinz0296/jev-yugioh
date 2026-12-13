@@ -193,3 +193,20 @@ impl Deck {
         problems
     }
 }
+
+impl std::fmt::Display for DeckProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeckProblem::UnknownCard(id) => write!(f, "card {} is not in the card database", id.0),
+            DeckProblem::NoScript(id) => write!(f, "card {} has no script", id.0),
+            DeckProblem::MainSize(n) => write!(f, "main deck has {n} cards (needs 40 to 60)"),
+            DeckProblem::ExtraSize(n) => write!(f, "extra deck has {n} cards (at most 15)"),
+            DeckProblem::WrongSection(id) => {
+                write!(f, "card {} is in the wrong deck section", id.0)
+            }
+            DeckProblem::TooManyCopies { id, count, limit } => {
+                write!(f, "card {} appears {count} times (limit {limit})", id.0)
+            }
+        }
+    }
+}
