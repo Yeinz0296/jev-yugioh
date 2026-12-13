@@ -1,0 +1,118 @@
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::Path;
+
+const TYPE_FUSION: u32 = 0x40;
+const TYPE_SYNCHRO: u32 = 0x2000;
+const TYPE_XYZ: u32 = 0x80_0000;
+const TYPE_LINK: u32 = 0x400_0000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CardId(pub u32);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Card {
+    pub id: CardId,
+    pub alias: Option<CardId>,
+    pub setcodes: Vec<u16>,
+    /// Raw ocgcore TYPE_ bits.
+    pub kind: u32,
+    pub level: u32,
+    pub lscale: u32,
+    pub rscale: u32,
+    pub attribute: u32,
+    pub race: u64,
+    pub attack: i32,
+    pub defense: i32,
+    pub link_marker: u32,
+    pub name: String,
+    pub text: String,
+}
+
+impl Card {
+    pub fn is_extra_deck(&self) -> bool {
+        self.kind & (TYPE_FUSION | TYPE_SYNCHRO | TYPE_XYZ | TYPE_LINK) != 0
+    }
+
+    pub fn base_id(&self) -> CardId {
+        self.alias.unwrap_or(self.id)
+    }
+}
+
+pub struct CardDb {
+    cards: HashMap<CardId, Card>,
+}
+
+impl CardDb {
+    pub fn open(path: &Path) -> Result<CardDb> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("opening card database {}", path.display()))?;
+        let mut stmt = conn.prepare(
+            "SELECT d.id, d.alias, d.setcode, d.type, d.atk, d.def, d.level, d.race, d.attribute,
+                    COALESCE(t.name, ''), COALESCE(t.desc, '')
+             FROM datas d LEFT JOIN texts t ON t.id = d.id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, String>(10)?,
+            ))
+        })?;
+        let mut cards = HashMap::new();
+        for row in rows {
+            let (id, alias, setcode, kind, atk, def, level, race, attribute, name, text) = row?;
+            let kind = kind as u32;
+            let level = level as u32;
+            let is_link = kind & TYPE_LINK != 0;
+            let setcode = setcode as u64;
+            let setcodes = (0..4)
+                .map(|i| ((setcode >> (16 * i)) & 0xFFFF) as u16)
+                .filter(|&s| s != 0)
+                .collect();
+            let id = CardId(id as u32);
+            cards.insert(
+                id,
+                Card {
+                    id,
+                    alias: (alias != 0).then_some(CardId(alias as u32)),
+                    setcodes,
+                    kind,
+                    level: level & 0xFF,
+                    lscale: (level >> 24) & 0xFF,
+                    rscale: (level >> 16) & 0xFF,
+                    attribute: attribute as u32,
+                    race: race as u64,
+                    attack: atk as i32,
+                    defense: if is_link { 0 } else { def as i32 },
+                    link_marker: if is_link { def as u32 } else { 0 },
+                    name,
+                    text,
+                },
+            );
+        }
+        Ok(CardDb { cards })
+    }
+
+    pub fn get(&self, id: CardId) -> Option<&Card> {
+        self.cards.get(&id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.cards.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cards.is_empty()
+    }
+}

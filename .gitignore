@@ -1,4 +1,4 @@
-target/
-data/
-runs/
-.superpowers/
+/target/
+/data/
+/runs/
+/.superpowers/
