@@ -40,7 +40,10 @@ impl ScriptDir {
     }
 
     pub fn has_script(&self, id: CardId) -> bool {
-        self.root.join("official").join(format!("c{}.lua", id.0)).is_file()
+        self.root
+            .join("official")
+            .join(format!("c{}.lua", id.0))
+            .is_file()
     }
 
     /// Reads a script by file name, looking in the root and then `official/`.
@@ -53,8 +56,9 @@ impl ScriptDir {
 
 /// ocgcore needs no script for a plain Normal Monster (Normal Pendulums do need one).
 fn needs_script(card: &Card) -> bool {
-    let plain_normal =
-        card.kind & TYPE_MONSTER != 0 && card.kind & TYPE_NORMAL != 0 && card.kind & TYPE_PENDULUM == 0;
+    let plain_normal = card.kind & TYPE_MONSTER != 0
+        && card.kind & TYPE_NORMAL != 0
+        && card.kind & TYPE_PENDULUM == 0;
     !plain_normal
 }
 
@@ -111,7 +115,10 @@ impl Deck {
                         Some(0) => deck.main.push(CardId(id)),
                         Some(1) => deck.extra.push(CardId(id)),
                         Some(2) => deck.side.push(CardId(id)),
-                        _ => bail!("line {}: card id outside a #main, #extra or !side section", n + 1),
+                        _ => bail!(
+                            "line {}: card id outside a #main, #extra or !side section",
+                            n + 1
+                        ),
                     }
                 }
             }

@@ -32,8 +32,12 @@ impl Banlist {
             let (Some(id), Some(limit)) = (parts.next(), parts.next()) else {
                 bail!("line {}: expected '<id> <limit>'", n + 1);
             };
-            let id: u32 = id.parse().with_context(|| format!("line {}: bad card id", n + 1))?;
-            let limit: u8 = limit.parse().with_context(|| format!("line {}: bad limit", n + 1))?;
+            let id: u32 = id
+                .parse()
+                .with_context(|| format!("line {}: bad card id", n + 1))?;
+            let limit: u8 = limit
+                .parse()
+                .with_context(|| format!("line {}: bad limit", n + 1))?;
             limits.insert(CardId(id), limit);
         }
         let Some(name) = name else {

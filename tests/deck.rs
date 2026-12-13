@@ -41,11 +41,20 @@ fn env(script_ids: &[u32]) -> Env {
     let root = dir.path().join("scripts");
     std::fs::create_dir_all(root.join("official")).unwrap();
     for id in script_ids {
-        std::fs::write(root.join("official").join(format!("c{id}.lua")), b"-- script").unwrap();
+        std::fs::write(
+            root.join("official").join(format!("c{id}.lua")),
+            b"-- script",
+        )
+        .unwrap();
     }
     std::fs::write(root.join("constant.lua"), b"-- constants").unwrap();
     let banlist = Banlist::parse("!test\n103 0\n").unwrap();
-    Env { _dir: dir, db, scripts: ScriptDir::new(root), banlist }
+    Env {
+        _dir: dir,
+        db,
+        scripts: ScriptDir::new(root),
+        banlist,
+    }
 }
 
 fn ids(v: &[u32]) -> Vec<CardId> {
@@ -72,7 +81,11 @@ fn ydk_rejects_garbage() {
 #[test]
 fn rejects_unknown_id() {
     let e = env(&[101]);
-    let deck = Deck { main: ids(&[999]), extra: vec![], side: vec![] };
+    let deck = Deck {
+        main: ids(&[999]),
+        extra: vec![],
+        side: vec![],
+    };
     let problems = deck.check(&e.db, &e.banlist, &e.scripts);
     assert!(problems.contains(&DeckProblem::UnknownCard(CardId(999))));
 }
@@ -80,72 +93,138 @@ fn rejects_unknown_id() {
 #[test]
 fn counts_alias_as_same_card() {
     let e = env(&[101, 102]);
-    let deck = Deck { main: ids(&[101, 101, 102, 102]), extra: vec![], side: vec![] };
+    let deck = Deck {
+        main: ids(&[101, 101, 102, 102]),
+        extra: vec![],
+        side: vec![],
+    };
     let problems = deck.check(&e.db, &e.banlist, &e.scripts);
-    assert!(problems.contains(&DeckProblem::TooManyCopies { id: CardId(101), count: 4, limit: 3 }));
+    assert!(problems.contains(&DeckProblem::TooManyCopies {
+        id: CardId(101),
+        count: 4,
+        limit: 3
+    }));
 }
 
 #[test]
 fn extra_deck_monster_in_main_is_wrong_section() {
     let e = env(&[200]);
-    let deck = Deck { main: ids(&[200]), extra: vec![], side: vec![] };
-    assert!(deck.check(&e.db, &e.banlist, &e.scripts).contains(&DeckProblem::WrongSection(CardId(200))));
-    let deck = Deck { main: vec![], extra: ids(&[101]), side: vec![] };
+    let deck = Deck {
+        main: ids(&[200]),
+        extra: vec![],
+        side: vec![],
+    };
+    assert!(deck
+        .check(&e.db, &e.banlist, &e.scripts)
+        .contains(&DeckProblem::WrongSection(CardId(200))));
+    let deck = Deck {
+        main: vec![],
+        extra: ids(&[101]),
+        side: vec![],
+    };
     let e = env(&[101]);
-    assert!(deck.check(&e.db, &e.banlist, &e.scripts).contains(&DeckProblem::WrongSection(CardId(101))));
+    assert!(deck
+        .check(&e.db, &e.banlist, &e.scripts)
+        .contains(&DeckProblem::WrongSection(CardId(101))));
 }
 
 #[test]
 fn main_size_39_and_61_rejected() {
     let e = env(&[101]);
     for n in [39usize, 61] {
-        let deck = Deck { main: vec![CardId(101); n], extra: vec![], side: vec![] };
+        let deck = Deck {
+            main: vec![CardId(101); n],
+            extra: vec![],
+            side: vec![],
+        };
         let problems = deck.check(&e.db, &e.banlist, &e.scripts);
         assert!(problems.contains(&DeckProblem::MainSize(n)), "{n}");
     }
-    let deck = Deck { main: vec![CardId(101); 40], extra: vec![], side: vec![] };
+    let deck = Deck {
+        main: vec![CardId(101); 40],
+        extra: vec![],
+        side: vec![],
+    };
     let problems = deck.check(&e.db, &e.banlist, &e.scripts);
-    assert!(!problems.iter().any(|p| matches!(p, DeckProblem::MainSize(_))));
+    assert!(!problems
+        .iter()
+        .any(|p| matches!(p, DeckProblem::MainSize(_))));
 }
 
 #[test]
 fn extra_size_16_rejected() {
     let e = env(&[200]);
-    let deck = Deck { main: vec![], extra: vec![CardId(200); 16], side: vec![] };
-    assert!(deck.check(&e.db, &e.banlist, &e.scripts).contains(&DeckProblem::ExtraSize(16)));
+    let deck = Deck {
+        main: vec![],
+        extra: vec![CardId(200); 16],
+        side: vec![],
+    };
+    assert!(deck
+        .check(&e.db, &e.banlist, &e.scripts)
+        .contains(&DeckProblem::ExtraSize(16)));
 }
 
 #[test]
 fn forbidden_card_rejected() {
     let e = env(&[103]);
-    let deck = Deck { main: ids(&[103]), extra: vec![], side: vec![] };
+    let deck = Deck {
+        main: ids(&[103]),
+        extra: vec![],
+        side: vec![],
+    };
     assert!(deck
         .check(&e.db, &e.banlist, &e.scripts)
-        .contains(&DeckProblem::TooManyCopies { id: CardId(103), count: 1, limit: 0 }));
+        .contains(&DeckProblem::TooManyCopies {
+            id: CardId(103),
+            count: 1,
+            limit: 0
+        }));
 }
 
 #[test]
 fn missing_script_reported() {
     let e = env(&[]);
-    let deck = Deck { main: ids(&[101]), extra: vec![], side: vec![] };
-    assert!(deck.check(&e.db, &e.banlist, &e.scripts).contains(&DeckProblem::NoScript(CardId(101))));
+    let deck = Deck {
+        main: ids(&[101]),
+        extra: vec![],
+        side: vec![],
+    };
+    assert!(deck
+        .check(&e.db, &e.banlist, &e.scripts)
+        .contains(&DeckProblem::NoScript(CardId(101))));
 }
 
 #[test]
 fn normal_monster_without_script_is_fine() {
     let e = env(&[]);
-    let deck = Deck { main: ids(&[100]), extra: vec![], side: vec![] };
+    let deck = Deck {
+        main: ids(&[100]),
+        extra: vec![],
+        side: vec![],
+    };
     let problems = deck.check(&e.db, &e.banlist, &e.scripts);
-    assert!(!problems.iter().any(|p| matches!(p, DeckProblem::NoScript(_))));
+    assert!(!problems
+        .iter()
+        .any(|p| matches!(p, DeckProblem::NoScript(_))));
     // A Normal Pendulum monster still needs its Pendulum script.
-    let deck = Deck { main: ids(&[400]), extra: vec![], side: vec![] };
-    assert!(deck.check(&e.db, &e.banlist, &e.scripts).contains(&DeckProblem::NoScript(CardId(400))));
+    let deck = Deck {
+        main: ids(&[400]),
+        extra: vec![],
+        side: vec![],
+    };
+    assert!(deck
+        .check(&e.db, &e.banlist, &e.scripts)
+        .contains(&DeckProblem::NoScript(CardId(400))));
 }
 
 #[test]
 fn only_size_problem_for_empty_main() {
     let e = env(&[200]);
-    let deck = Deck { main: vec![], extra: ids(&[200]), side: vec![] };
+    let deck = Deck {
+        main: vec![],
+        extra: ids(&[200]),
+        side: vec![],
+    };
     let problems = deck.check(&e.db, &e.banlist, &e.scripts);
     assert_eq!(problems, vec![DeckProblem::MainSize(0)]);
 }
@@ -163,24 +242,44 @@ fn script_dir_lookup() {
 #[test]
 fn alt_art_uses_original_script() {
     let e = env(&[101]);
-    let deck = Deck { main: ids(&[104]), extra: vec![], side: vec![] };
+    let deck = Deck {
+        main: ids(&[104]),
+        extra: vec![],
+        side: vec![],
+    };
     let problems = deck.check(&e.db, &e.banlist, &e.scripts);
-    assert!(!problems.iter().any(|p| matches!(p, DeckProblem::NoScript(_))));
+    assert!(!problems
+        .iter()
+        .any(|p| matches!(p, DeckProblem::NoScript(_))));
     // Alias 49 away is not alt art: it needs its own script, reported under its own id.
-    let deck = Deck { main: ids(&[150]), extra: vec![], side: vec![] };
-    assert!(deck.check(&e.db, &e.banlist, &e.scripts).contains(&DeckProblem::NoScript(CardId(150))));
+    let deck = Deck {
+        main: ids(&[150]),
+        extra: vec![],
+        side: vec![],
+    };
+    assert!(deck
+        .check(&e.db, &e.banlist, &e.scripts)
+        .contains(&DeckProblem::NoScript(CardId(150))));
 }
 
 #[test]
 fn side_deck_is_not_checked_for_playability() {
     let e = env(&[]);
-    let deck = Deck { main: ids(&[100]), extra: vec![], side: ids(&[101, 999]) };
+    let deck = Deck {
+        main: ids(&[100]),
+        extra: vec![],
+        side: ids(&[101, 999]),
+    };
     assert!(deck.check_playable(&e.db, &e.scripts).is_empty());
     let problems = deck.check(&e.db, &e.banlist, &e.scripts);
     assert!(problems.contains(&DeckProblem::NoScript(CardId(101))));
     assert!(problems.contains(&DeckProblem::UnknownCard(CardId(999))));
     // Main and extra cards are still checked.
-    let deck = Deck { main: ids(&[101]), extra: ids(&[999]), side: vec![] };
+    let deck = Deck {
+        main: ids(&[101]),
+        extra: ids(&[999]),
+        side: vec![],
+    };
     let problems = deck.check_playable(&e.db, &e.scripts);
     assert!(problems.contains(&DeckProblem::NoScript(CardId(101))));
     assert!(problems.contains(&DeckProblem::UnknownCard(CardId(999))));

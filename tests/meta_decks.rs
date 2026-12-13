@@ -38,7 +38,11 @@ fn missing_side_deck_is_empty() {
 fn seed(dir: &std::path::Path, pages: &[(usize, &str)]) {
     std::fs::create_dir_all(dir.join("raw")).unwrap();
     for (offset, body) in pages {
-        std::fs::write(dir.join("raw").join(format!("meta_decks_{offset}.json")), body).unwrap();
+        std::fs::write(
+            dir.join("raw").join(format!("meta_decks_{offset}.json")),
+            body,
+        )
+        .unwrap();
     }
 }
 
@@ -50,7 +54,10 @@ fn scrape_reads_cached_pages_and_writes_jsonl() {
     assert_eq!((report.pages, report.decks), (1, 2));
     assert!(report.bad_pages.is_empty());
     let text = std::fs::read_to_string(dir.path().join("meta_decks.jsonl")).unwrap();
-    let back: Vec<MetaDeck> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let back: Vec<MetaDeck> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
     assert_eq!(back, parse_page(FIXTURE).unwrap());
 }
 

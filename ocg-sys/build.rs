@@ -7,16 +7,30 @@ const LUA_SRC: &[&str] = &[
 ];
 
 const CORE_SRC: &[&str] = &[
-    "card", "duel", "effect", "field", "interpreter", "libcard", "libdebug", "libduel",
-    "libeffect", "libgroup", "ocgapi", "operations", "playerop", "processor", "processor_visit",
+    "card",
+    "duel",
+    "effect",
+    "field",
+    "interpreter",
+    "libcard",
+    "libdebug",
+    "libduel",
+    "libeffect",
+    "libgroup",
+    "ocgapi",
+    "operations",
+    "playerop",
+    "processor",
+    "processor_visit",
     "scriptlib",
 ];
 
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    let core = manifest.join("../vendor/ygopro-core").canonicalize().expect(
-        "vendor/ygopro-core missing; run `git submodule update --init --recursive`",
-    );
+    let core = manifest
+        .join("../vendor/ygopro-core")
+        .canonicalize()
+        .expect("vendor/ygopro-core missing; run `git submodule update --init --recursive`");
     let lua = core.join("lua");
     let lua_src = lua.join("src");
 

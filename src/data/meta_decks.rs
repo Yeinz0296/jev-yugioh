@@ -10,7 +10,8 @@ use std::path::Path;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-const PAGE_URL: &str = "https://ygoprodeck.com/api/decks/getDecks.php?format=Tournament%20Meta%20Decks";
+const PAGE_URL: &str =
+    "https://ygoprodeck.com/api/decks/getDecks.php?format=Tournament%20Meta%20Decks";
 const MIN_INTERVAL: Duration = Duration::from_secs(1);
 
 /// A tournament-winning Deck scraped from YGOPRODeck.
@@ -52,10 +53,17 @@ struct RawRecord {
 }
 
 fn parse_ids(section: Option<&str>) -> Result<Vec<CardId>> {
-    let Some(section) = section else { return Ok(Vec::new()) };
-    let ids: Vec<String> = serde_json::from_str(section).context("card list is not a JSON array of strings")?;
+    let Some(section) = section else {
+        return Ok(Vec::new());
+    };
+    let ids: Vec<String> =
+        serde_json::from_str(section).context("card list is not a JSON array of strings")?;
     ids.iter()
-        .map(|s| s.parse::<u32>().map(CardId).with_context(|| format!("bad card id '{s}'")))
+        .map(|s| {
+            s.parse::<u32>()
+                .map(CardId)
+                .with_context(|| format!("bad card id '{s}'"))
+        })
         .collect()
 }
 
@@ -66,7 +74,9 @@ fn parse_date(description: &str) -> Option<NaiveDate> {
     let line = &line[..line.find("</p>")?];
     let tail = line.rsplit(['–', ';', '-']).next()?.trim();
     let words: Vec<&str> = tail.split_whitespace().collect();
-    let [month, day, year] = words[..] else { return None };
+    let [month, day, year] = words[..] else {
+        return None;
+    };
     let day = day.trim_end_matches(|c: char| c.is_ascii_alphabetic());
     NaiveDate::parse_from_str(&format!("{month} {day} {year}"), "%B %d %Y").ok()
 }
@@ -89,7 +99,8 @@ fn convert(r: RawRecord) -> Result<MetaDeck> {
 
 /// Parses one page of the `getDecks.php` endpoint (a JSON array of records).
 pub fn parse_page(json: &str) -> Result<Vec<MetaDeck>> {
-    let records: Vec<RawRecord> = serde_json::from_str(json).context("page is not a JSON array of Deck records")?;
+    let records: Vec<RawRecord> =
+        serde_json::from_str(json).context("page is not a JSON array of Deck records")?;
     records
         .into_iter()
         .map(|r| {
@@ -117,7 +128,11 @@ pub fn scrape(data_dir: &Path, refresh: bool) -> Result<ScrapeReport> {
     let mut offset = 0usize;
     loop {
         let cache = raw_dir.join(format!("meta_decks_{offset}.json"));
-        let cached = if refresh { None } else { fs::read_to_string(&cache).ok() };
+        let cached = if refresh {
+            None
+        } else {
+            fs::read_to_string(&cache).ok()
+        };
         let (body, fetched) = match cached {
             Some(b) => (b, false),
             None => {
@@ -157,7 +172,10 @@ pub fn scrape(data_dir: &Path, refresh: bool) -> Result<ScrapeReport> {
             }
         }
         if all.len() == before {
-            report.bad_pages.push((offset, "no new records (endpoint may ignore offset)".to_string()));
+            report.bad_pages.push((
+                offset,
+                "no new records (endpoint may ignore offset)".to_string(),
+            ));
             break;
         }
         if fetched {
