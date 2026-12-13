@@ -1,0 +1,159 @@
+use crate::data::banlist::Banlist;
+use crate::data::cards::{Card, CardDb, CardId};
+use anyhow::{bail, Result};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+const TYPE_MONSTER: u32 = 0x1;
+const TYPE_NORMAL: u32 = 0x10;
+const TYPE_PENDULUM: u32 = 0x100_0000;
+
+const MAIN_RANGE: std::ops::RangeInclusive<usize> = 40..=60;
+const EXTRA_MAX: usize = 15;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Deck {
+    pub main: Vec<CardId>,
+    pub extra: Vec<CardId>,
+    pub side: Vec<CardId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeckProblem {
+    UnknownCard(CardId),
+    NoScript(CardId),
+    MainSize(usize),
+    ExtraSize(usize),
+    WrongSection(CardId),
+    TooManyCopies { id: CardId, count: usize, limit: u8 },
+}
+
+/// A directory of ocgcore Lua scripts (a CardScripts checkout).
+#[derive(Debug, Clone)]
+pub struct ScriptDir {
+    root: PathBuf,
+}
+
+impl ScriptDir {
+    pub fn new(root: impl Into<PathBuf>) -> ScriptDir {
+        ScriptDir { root: root.into() }
+    }
+
+    pub fn has_script(&self, id: CardId) -> bool {
+        self.root.join("official").join(format!("c{}.lua", id.0)).is_file()
+    }
+
+    /// Reads a script by file name, looking in the root and then `official/`.
+    pub fn read(&self, name: &str) -> Option<Vec<u8>> {
+        std::fs::read(self.root.join(name))
+            .or_else(|_| std::fs::read(self.root.join("official").join(name)))
+            .ok()
+    }
+}
+
+/// ocgcore needs no script for a plain Normal Monster (Normal Pendulums do need one).
+fn needs_script(card: &Card) -> bool {
+    let plain_normal =
+        card.kind & TYPE_MONSTER != 0 && card.kind & TYPE_NORMAL != 0 && card.kind & TYPE_PENDULUM == 0;
+    !plain_normal
+}
+
+impl Deck {
+    pub fn from_ydk(text: &str) -> Result<Deck> {
+        let mut deck = Deck::default();
+        let mut section: Option<u8> = None;
+        for (n, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            match line {
+                "#main" => section = Some(0),
+                "#extra" => section = Some(1),
+                "!side" => section = Some(2),
+                _ if line.starts_with('#') => {}
+                _ => {
+                    let id: u32 = line
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("line {}: bad card id '{line}'", n + 1))?;
+                    match section {
+                        Some(0) => deck.main.push(CardId(id)),
+                        Some(1) => deck.extra.push(CardId(id)),
+                        Some(2) => deck.side.push(CardId(id)),
+                        _ => bail!("line {}: card id outside a #main, #extra or !side section", n + 1),
+                    }
+                }
+            }
+        }
+        Ok(deck)
+    }
+
+    pub fn to_ydk(&self) -> String {
+        let mut out = String::from("#created by yugioh-algo\n#main\n");
+        for id in &self.main {
+            out.push_str(&format!("{}\n", id.0));
+        }
+        out.push_str("#extra\n");
+        for id in &self.extra {
+            out.push_str(&format!("{}\n", id.0));
+        }
+        out.push_str("!side\n");
+        for id in &self.side {
+            out.push_str(&format!("{}\n", id.0));
+        }
+        out
+    }
+
+    /// Checks the Deck against TCG construction rules. Empty means legal.
+    pub fn check(&self, db: &CardDb, banlist: &Banlist, scripts: &ScriptDir) -> Vec<DeckProblem> {
+        let mut problems = Vec::new();
+        let mut unknown = Vec::new();
+        let mut no_script = Vec::new();
+        let mut copies: BTreeMap<CardId, usize> = BTreeMap::new();
+
+        if !MAIN_RANGE.contains(&self.main.len()) {
+            problems.push(DeckProblem::MainSize(self.main.len()));
+        }
+        if self.extra.len() > EXTRA_MAX {
+            problems.push(DeckProblem::ExtraSize(self.extra.len()));
+        }
+
+        // (id, section): 0 main, 1 extra, 2 side
+        let all = self
+            .main
+            .iter()
+            .map(|&id| (id, 0))
+            .chain(self.extra.iter().map(|&id| (id, 1)))
+            .chain(self.side.iter().map(|&id| (id, 2)));
+        for (id, section) in all {
+            let Some(card) = db.get(id) else {
+                if !unknown.contains(&id) {
+                    unknown.push(id);
+                    problems.push(DeckProblem::UnknownCard(id));
+                }
+                continue;
+            };
+            *copies.entry(card.base_id()).or_insert(0) += 1;
+            if needs_script(card) && !scripts.has_script(id) && !no_script.contains(&id) {
+                no_script.push(id);
+                problems.push(DeckProblem::NoScript(id));
+            }
+            let wrong = match section {
+                0 => card.is_extra_deck(),
+                1 => !card.is_extra_deck(),
+                _ => false,
+            };
+            if wrong {
+                problems.push(DeckProblem::WrongSection(id));
+            }
+        }
+
+        for (id, count) in copies {
+            let limit = banlist.limit(id);
+            if count > limit as usize {
+                problems.push(DeckProblem::TooManyCopies { id, count, limit });
+            }
+        }
+        problems
+    }
+}
