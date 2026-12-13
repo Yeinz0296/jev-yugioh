@@ -113,11 +113,29 @@ impl Deck {
         out
     }
 
+    /// Checks that the engine can run every card: each id exists in `db`
+    /// and has a script when it needs one. Returns only `UnknownCard` and
+    /// `NoScript` problems, each id at most once.
+    pub fn check_playable(&self, db: &CardDb, scripts: &ScriptDir) -> Vec<DeckProblem> {
+        let mut problems = Vec::new();
+        for &id in self.main.iter().chain(&self.extra).chain(&self.side) {
+            let problem = match db.get(id) {
+                None => DeckProblem::UnknownCard(id),
+                Some(card) if needs_script(card) && !scripts.has_script(script_id(card)) => {
+                    DeckProblem::NoScript(id)
+                }
+                Some(_) => continue,
+            };
+            if !problems.contains(&problem) {
+                problems.push(problem);
+            }
+        }
+        problems
+    }
+
     /// Checks the Deck against TCG construction rules. Empty means legal.
     pub fn check(&self, db: &CardDb, banlist: &Banlist, scripts: &ScriptDir) -> Vec<DeckProblem> {
         let mut problems = Vec::new();
-        let mut unknown = Vec::new();
-        let mut no_script = Vec::new();
         let mut copies: BTreeMap<CardId, usize> = BTreeMap::new();
 
         if !MAIN_RANGE.contains(&self.main.len()) {
@@ -126,6 +144,7 @@ impl Deck {
         if self.extra.len() > EXTRA_MAX {
             problems.push(DeckProblem::ExtraSize(self.extra.len()));
         }
+        problems.extend(self.check_playable(db, scripts));
 
         // (id, section): 0 main, 1 extra, 2 side
         let all = self
@@ -135,18 +154,8 @@ impl Deck {
             .chain(self.extra.iter().map(|&id| (id, 1)))
             .chain(self.side.iter().map(|&id| (id, 2)));
         for (id, section) in all {
-            let Some(card) = db.get(id) else {
-                if !unknown.contains(&id) {
-                    unknown.push(id);
-                    problems.push(DeckProblem::UnknownCard(id));
-                }
-                continue;
-            };
+            let Some(card) = db.get(id) else { continue };
             *copies.entry(card.base_id()).or_insert(0) += 1;
-            if needs_script(card) && !scripts.has_script(script_id(card)) && !no_script.contains(&id) {
-                no_script.push(id);
-                problems.push(DeckProblem::NoScript(id));
-            }
             let wrong = match section {
                 0 => card.is_extra_deck(),
                 1 => !card.is_extra_deck(),
