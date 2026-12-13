@@ -5,16 +5,17 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{LineWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::exit;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use yugioh_algo::data::banlist::Banlist;
 use yugioh_algo::data::cards::CardDb;
 use yugioh_algo::data::deck::{Deck, DeckProblem, ScriptDir};
 use yugioh_algo::data::meta_decks::{self, MetaDeck};
 use yugioh_algo::data::sync;
-use yugioh_algo::duel::{play_duel, DuelOutcome};
+use yugioh_algo::duel::{play_duel, DuelOutcome, DuelResult};
 use yugioh_algo::engine::DuelSetup;
 use yugioh_algo::pilot::GreedyPilot;
-use yugioh_algo::watchdog::Watchdog;
+use yugioh_algo::watchdog::{Claim, ClaimingLog, Watchdog};
 
 #[derive(Parser)]
 #[command(name = "ygo", about = "Yu-Gi-Oh deck builder and duel simulator")]
@@ -179,7 +180,8 @@ fn duel(args: DuelArgs) -> Result<i32> {
     if let Some(dir) = log_path.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(dir)?;
     }
-    let mut log = LineWriter::new(File::create(&log_path)?);
+    let claim = Arc::new(Claim::default());
+    let mut log = ClaimingLog::new(LineWriter::new(File::create(&log_path)?), claim.clone());
     let run_line = json!({"run": {
         "first": args.first, "second": args.second, "seed": args.seed,
         "pilots": ["greedy", "greedy"],
@@ -188,9 +190,15 @@ fn duel(args: DuelArgs) -> Result<i32> {
     log.write_all(b"\n")?;
 
     // The engine can hang inside OCG_DuelProcess and cannot be interrupted, so
-    // a timer thread records the abort, reports, and ends the process.
+    // a timer thread records the abort, reports, and ends the process. The
+    // claim guarantees exactly one `duel_end` line: whoever claims first owns
+    // the ending, and the loser does nothing (the Duel loop's write fails).
     let wd_log = log_path.clone();
+    let wd_claim = claim.clone();
     let watchdog = Watchdog::arm(Duration::from_secs(args.timeout), move || {
+        if !wd_claim.claim_for_watchdog() {
+            return;
+        }
         let result = timeout_result(&wd_log);
         if let Ok(mut f) = OpenOptions::new().append(true).open(&wd_log) {
             let _ = writeln!(f, "{}", json!({"duel_end": result}));
@@ -201,7 +209,7 @@ fn duel(args: DuelArgs) -> Result<i32> {
 
     let mut a = GreedyPilot::new(&db);
     let mut b = GreedyPilot::new(&db);
-    let result = play_duel(
+    let played = play_duel(
         DuelSetup {
             db: &db,
             scripts: &scripts,
@@ -210,7 +218,14 @@ fn duel(args: DuelArgs) -> Result<i32> {
         },
         [&mut a, &mut b],
         &mut log,
-    )?;
+    );
+    if claim.watchdog_won() {
+        // The watchdog is writing the result and will exit the process.
+        loop {
+            std::thread::park();
+        }
+    }
+    let result = played?;
     watchdog.disarm();
     log.flush()?;
     print_result(&result, &log_path);
@@ -220,10 +235,10 @@ fn duel(args: DuelArgs) -> Result<i32> {
     })
 }
 
-/// The `duel_end` payload for a Duel the watchdog cut off, with the turn and
-/// decision counts recovered from the log written so far.
-fn timeout_result(log_path: &Path) -> Value {
-    let (mut turns, mut decisions) = (0u64, 0u64);
+/// The result for a Duel the watchdog cut off, with the turn and decision
+/// counts recovered from the log written so far.
+fn timeout_result(log_path: &Path) -> DuelResult {
+    let (mut turns, mut decisions) = (0u32, 0u32);
     if let Ok(text) = fs::read_to_string(log_path) {
         for v in text
             .lines()
@@ -231,37 +246,29 @@ fn timeout_result(log_path: &Path) -> Value {
         {
             if v.get("pilot").is_some() {
                 decisions += 1;
-                turns = turns.max(v["turn"].as_u64().unwrap_or(0));
+                turns = turns.max(v["turn"].as_u64().unwrap_or(0) as u32);
             }
         }
     }
-    json!({"outcome": {"Aborted": {"reason": "engine timeout"}}, "turns": turns, "decisions": decisions})
+    DuelResult {
+        outcome: DuelOutcome::Aborted {
+            reason: "engine timeout".into(),
+        },
+        turns,
+        decisions,
+    }
 }
 
-fn print_result<T: serde::Serialize>(result: &T, log_path: &Path) {
-    let v = serde_json::to_value(result).unwrap_or(Value::Null);
-    let outcome = match v.get("outcome") {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Object(o)) => match o.iter().next() {
-            Some((k, Value::Object(inner))) if k == "Win" => {
-                format!(
-                    "winner player {}",
-                    inner.get("winner").unwrap_or(&Value::Null)
-                )
-            }
-            Some((k, Value::Object(inner))) => format!(
-                "{} ({})",
-                k.to_lowercase(),
-                inner.get("reason").and_then(Value::as_str).unwrap_or("")
-            ),
-            _ => "unknown".into(),
-        },
-        _ => "unknown".into(),
+fn print_result(result: &DuelResult, log_path: &Path) {
+    let outcome = match &result.outcome {
+        DuelOutcome::Win { winner, .. } => format!("winner player {winner}"),
+        DuelOutcome::Draw => "draw".to_string(),
+        DuelOutcome::Aborted { reason } => format!("aborted ({reason})"),
     };
     println!(
         "result: {outcome}; turns {}; decisions {}; log {}",
-        v["turns"],
-        v["decisions"],
+        result.turns,
+        result.decisions,
         log_path.display()
     );
 }
