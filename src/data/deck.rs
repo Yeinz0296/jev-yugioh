@@ -11,7 +11,7 @@ const TYPE_PENDULUM: u32 = 0x100_0000;
 const MAIN_RANGE: std::ops::RangeInclusive<usize> = 40..=60;
 const EXTRA_MAX: usize = 15;
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Deck {
     pub main: Vec<CardId>,
     pub extra: Vec<CardId>,
