@@ -5,7 +5,7 @@ use yugioh_algo::data::cards::{CardDb, CardId};
 use yugioh_algo::data::deck::{Deck, DeckProblem, ScriptDir};
 
 // 100 Normal monster, 101 effect monster, 102 alias of 101, 103 effect monster (forbidden),
-// 200 fusion monster, 400 normal pendulum monster.
+// 104 alt art of 101 (alias+3), 105 far alias of 101, 200 fusion monster, 400 normal pendulum monster.
 fn make_db(dir: &tempfile::TempDir) -> PathBuf {
     let path = dir.path().join("mini.cdb");
     let c = Connection::open(&path).unwrap();
@@ -19,6 +19,8 @@ fn make_db(dir: &tempfile::TempDir) -> PathBuf {
          INSERT INTO datas VALUES (101, 3, 0, 0, 33, 1000, 1000, 4, 1, 1, 0);
          INSERT INTO datas VALUES (102, 3, 101, 0, 33, 1000, 1000, 4, 1, 1, 0);
          INSERT INTO datas VALUES (103, 3, 0, 0, 33, 1000, 1000, 4, 1, 1, 0);
+         INSERT INTO datas VALUES (104, 3, 101, 0, 33, 1000, 1000, 4, 1, 1, 0);
+         INSERT INTO datas VALUES (150, 3, 101, 0, 33, 1000, 1000, 4, 1, 1, 0);
          INSERT INTO datas VALUES (200, 3, 0, 0, 65, 2500, 2000, 6, 1, 1, 0);
          INSERT INTO datas VALUES (400, 3, 0, 0, 16777233, 1000, 1000, 4, 1, 1, 0);",
     )
@@ -156,4 +158,15 @@ fn script_dir_lookup() {
     assert_eq!(e.scripts.read("constant.lua").unwrap(), b"-- constants");
     assert_eq!(e.scripts.read("c101.lua").unwrap(), b"-- script");
     assert!(e.scripts.read("nope.lua").is_none());
+}
+
+#[test]
+fn alt_art_uses_original_script() {
+    let e = env(&[101]);
+    let deck = Deck { main: ids(&[104]), extra: vec![], side: vec![] };
+    let problems = deck.check(&e.db, &e.banlist, &e.scripts);
+    assert!(!problems.iter().any(|p| matches!(p, DeckProblem::NoScript(_))));
+    // Alias 49 away is not alt art: it needs its own script, reported under its own id.
+    let deck = Deck { main: ids(&[150]), extra: vec![], side: vec![] };
+    assert!(deck.check(&e.db, &e.banlist, &e.scripts).contains(&DeckProblem::NoScript(CardId(150))));
 }

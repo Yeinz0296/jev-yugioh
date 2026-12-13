@@ -58,6 +58,15 @@ fn needs_script(card: &Card) -> bool {
     !plain_normal
 }
 
+/// The id whose script ocgcore loads: the alias for alternate artwork
+/// (within 10 of the card's own id), else the card's own id.
+fn script_id(card: &Card) -> CardId {
+    match card.alias {
+        Some(a) if a.0 < card.id.0 + 10 && card.id.0 < a.0 + 10 => a,
+        _ => card.id,
+    }
+}
+
 impl Deck {
     pub fn from_ydk(text: &str) -> Result<Deck> {
         let mut deck = Deck::default();
@@ -134,7 +143,7 @@ impl Deck {
                 continue;
             };
             *copies.entry(card.base_id()).or_insert(0) += 1;
-            if needs_script(card) && !scripts.has_script(id) && !no_script.contains(&id) {
+            if needs_script(card) && !scripts.has_script(script_id(card)) && !no_script.contains(&id) {
                 no_script.push(id);
                 problems.push(DeckProblem::NoScript(id));
             }
