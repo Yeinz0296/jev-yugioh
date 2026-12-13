@@ -82,9 +82,24 @@ impl B {
 fn parse(msg: &RawMessage) -> Decision {
     let dir = tempfile::tempdir().unwrap();
     let db = mini_db(dir.path());
-    Decision::parse(msg, &db, &KNOWN)
+    let d = Decision::parse(msg, &db, &KNOWN)
         .unwrap()
-        .expect("a decision")
+        .expect("a decision");
+    assert_distinct_labels(&d);
+    d
+}
+
+/// Labels are what a player (or Jev) picks from, so no two may be equal.
+fn assert_distinct_labels(d: &Decision) {
+    let mut seen = std::collections::HashSet::new();
+    for o in &d.options {
+        assert!(
+            seen.insert(&o.label),
+            "duplicate label {:?} in {:#?}",
+            o.label,
+            d.options
+        );
+    }
 }
 
 fn i32le(v: i32) -> Vec<u8> {
@@ -159,8 +174,8 @@ fn idle_command_options_and_responses() {
             Action::ToEndPhase,
         ]
     );
-    assert_eq!(d.options[0].label, "Normal Summon Alpha");
-    assert_eq!(d.options[3].label, "Set Gamma");
+    assert_eq!(d.options[0].label, "Normal Summon Alpha (hand 1)");
+    assert_eq!(d.options[3].label, "Set Gamma (hand 2)");
     assert!(
         d.options[4].label.starts_with("Activate Beta"),
         "{:?}",
@@ -219,7 +234,7 @@ fn battle_command_options_and_responses() {
             Action::ToMainPhase2
         ]
     );
-    assert_eq!(d.options[1].label, "Attack with Alpha");
+    assert_eq!(d.options[1].label, "Attack with Alpha (Monster Zone 2)");
     assert_eq!(d.encode(&[0]).unwrap(), i32le(0));
     assert_eq!(d.encode(&[2]).unwrap(), i32le((1 << 16) | 1));
     assert_eq!(d.encode(&[3]).unwrap(), i32le(2));
@@ -405,7 +420,7 @@ fn select_tribute_checks_release_sum() {
     let d = parse(&msg);
     assert_eq!(d.kind, DecisionKind::SelectTribute);
     assert_eq!((d.min, d.max), (1, 2));
-    assert_eq!(d.options[0].label, "Tribute Alpha");
+    assert_eq!(d.options[0].label, "Tribute Alpha (Monster Zone 1)");
     let mut want = i32le(0);
     want.extend(1u32.to_le_bytes());
     want.extend(1u32.to_le_bytes());
@@ -468,7 +483,7 @@ fn select_unselect_card() {
     );
     assert_eq!(
         labels(&d)[..2],
-        ["Select Alpha (hand)", "Unselect Beta (hand)"]
+        ["Select Alpha (hand 1)", "Unselect Beta (hand 2)"]
     );
     let mut want = i32le(1);
     want.extend(i32le(1));
@@ -600,7 +615,8 @@ fn rock_paper_scissors() {
 
 /// Real names and types (from cards.cdb) for the cards the assertions name.
 fn fixture_db(dir: &Path) -> CardDb {
-    let cards: [(u32, u32, u32, &str); 14] = [
+    let cards: [(u32, u32, u32, &str); 15] = [
+        (64049762, 0, 0x10002, "Blitzclique - Breakaway"),
         (14558127, 0, 0x1021, "Ash Blossom & Joyous Spring"),
         (22912101, 0, 0x21, "Surge Blitzclique"),
         (24088928, 0, 0x21, "Skull Archfiend of Chaos"),
@@ -652,9 +668,71 @@ fn fixture_with(name: &str, known: &[CardId]) -> Decision {
     };
     let dir = tempfile::tempdir().unwrap();
     let db = fixture_db(dir.path());
-    Decision::parse(&msg, &db, known)
+    let d = Decision::parse(&msg, &db, known)
         .unwrap()
-        .expect("a decision")
+        .expect("a decision");
+    assert_distinct_labels(&d);
+    d
+}
+
+#[test]
+fn every_captured_fixture_has_distinct_labels() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/decisions");
+    let mut count = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        let stem = name.strip_suffix(".bin").expect("only .bin fixtures");
+        fixture(stem); // asserts distinct labels
+        count += 1;
+    }
+    assert!(count >= 18, "{count} fixtures");
+}
+
+#[test]
+fn same_card_in_different_places_gets_different_labels() {
+    // Two copies of one card in the GY, and one as material of a monster.
+    let msg = B::default()
+        .u8(0)
+        .u8(0)
+        .u32(1)
+        .u32(1)
+        .u32(3)
+        .card_info(101, 0, GRAVE, 6, 0)
+        .card_info(101, 0, GRAVE, 11, 0)
+        .card_info(101, 1, 0x80 | MZONE, 2, 1)
+        .msg(sys::MSG_SELECT_CARD);
+    let d = parse(&msg);
+    assert_eq!(
+        labels(&d),
+        vec![
+            "Beta (GY 7)",
+            "Beta (GY 12)",
+            "Beta (opponent's material 2 of Monster Zone 3)"
+        ]
+    );
+    // Identical places (the same effect offered twice) are numbered.
+    let msg = B::default()
+        .u8(0)
+        .u8(0)
+        .u8(0)
+        .u32(0)
+        .u32(0)
+        .u32(2)
+        .card_info(101, 0, GRAVE, 0, 0)
+        .u64(101 << 20)
+        .u8(0)
+        .card_info(101, 0, GRAVE, 0, 0)
+        .u64(101 << 20)
+        .u8(0)
+        .msg(sys::MSG_SELECT_CHAIN);
+    let d = parse(&msg);
+    assert_eq!(
+        labels(&d)[..2],
+        [
+            "Chain Beta effect 1 (GY 1)",
+            "Chain Beta effect 1 (GY 1) #2"
+        ]
+    );
 }
 
 fn fixture(name: &str) -> Decision {
@@ -686,7 +764,7 @@ fn captured_idle_command() {
             Action::ToEndPhase,
         ]
     );
-    assert_eq!(d.options[1].label, "Set Called by the Grave");
+    assert_eq!(d.options[1].label, "Set Called by the Grave (hand 2)");
     assert!(d.options[3]
         .label
         .starts_with("Activate Prohibited Power Patron Portal - Terminus effect 1"));
@@ -703,7 +781,10 @@ fn captured_battle_command() {
         actions(&d),
         vec![Action::Attack, Action::ToMainPhase2, Action::ToEndPhase]
     );
-    assert_eq!(d.options[0].label, "Attack with Mulcharmy Fuwalos");
+    assert_eq!(
+        d.options[0].label,
+        "Attack with Mulcharmy Fuwalos (Monster Zone 1)"
+    );
     assert_eq!(d.encode(&[0]).unwrap(), i32le(1));
     assert_eq!(d.encode(&[2]).unwrap(), i32le(3));
 }
@@ -767,6 +848,15 @@ fn captured_select_chain() {
     assert_eq!(d.options.len(), 8);
     assert_eq!(d.options[7].action, Action::PassChain);
     assert!(d.options[2].label.starts_with("Chain Surge Blitzclique"));
+    // The same card three times in the GY, told apart by GY position.
+    assert_eq!(
+        d.options[0].label,
+        "Chain Blitzclique - Breakaway effect 2 (GY 7)"
+    );
+    assert_eq!(
+        d.options[1].label,
+        "Chain Blitzclique - Breakaway effect 2 (GY 12)"
+    );
     assert_eq!(d.options[0].card.unwrap().location, GRAVE as u32);
     assert_eq!(d.encode(&[2]).unwrap(), i32le(2));
     assert_eq!(d.encode(&[7]).unwrap(), i32le(-1));
@@ -794,7 +884,9 @@ fn captured_select_disfield() {
     assert_eq!((d.min, d.max), (1, 1));
     assert_eq!(
         actions(&d),
-        (1..5).map(|s| Action::Place { zone: 1 << s }).collect::<Vec<_>>()
+        (1..5)
+            .map(|s| Action::Place { zone: 1 << s })
+            .collect::<Vec<_>>()
     );
     assert_eq!(d.encode(&[3]).unwrap(), vec![0, MZONE, 4]);
 }
@@ -813,7 +905,8 @@ fn captured_select_tribute() {
     let d = fixture("select_tribute_12795");
     assert_eq!(d.kind, DecisionKind::SelectTribute);
     assert_eq!((d.min, d.max, d.options.len()), (2, 2, 5));
-    assert_eq!(d.options[0].label, "Tribute Jurrac Megalo");
+    assert_eq!(d.options[0].label, "Tribute Jurrac Megalo (Monster Zone 1)");
+    assert_eq!(d.options[3].label, "Tribute Jurrac Megalo (Monster Zone 5)");
     assert_eq!(d.encode(&[0, 4]).unwrap(), cards_response(&[0, 4]));
     assert!(d.encode(&[0]).is_err());
 }
@@ -826,7 +919,7 @@ fn captured_select_sum() {
     assert_eq!(d.options.len(), 11);
     assert!(d.options[0]
         .label
-        .starts_with("Ame no Habakiri no Mitsurugi (hand)"));
+        .starts_with("Ame no Habakiri no Mitsurugi (hand 3)"));
     assert_eq!(d.encode(&[0]).unwrap(), cards_response(&[0]));
     assert_eq!(d.encode(&[1, 2]).unwrap(), cards_response(&[1, 2]));
     assert!(d.encode(&[5]).is_err(), "1 < 8");
@@ -851,7 +944,7 @@ fn captured_select_unselect_card() {
 fn captured_sort_card() {
     let d = fixture("sort_card_28944");
     assert_eq!(d.kind, DecisionKind::SortCard);
-    assert_eq!(d.options[0].label, "Pot of Prosperity (opponent's Deck)");
+    assert_eq!(d.options[0].label, "Pot of Prosperity (opponent's Deck 1)");
     assert_eq!(d.encode(&[1, 0]).unwrap(), vec![1, 0]);
 }
 
@@ -990,6 +1083,7 @@ mod driver {
                 .rev()
                 .find_map(|m| Decision::parse(m, db, &known).unwrap())
                 .unwrap_or_else(|| panic!("awaiting without a decision: {msgs:?}"));
+            assert_distinct_labels(&decision);
             *kinds.entry(decision.kind).or_default() += 1;
             let chosen = choose(&decision, &mut rng);
             if trace {

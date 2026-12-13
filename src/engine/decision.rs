@@ -192,6 +192,7 @@ impl Decision {
             db,
             player: 0,
             d: Builder::default(),
+            overlay_index: 0,
         };
         p.player = p.r.u8()?;
         if p.player > 1 {
@@ -200,7 +201,11 @@ impl Decision {
         let (kind, rule, min, max) = p
             .parse(msg.kind, known_ids)
             .with_context(|| format!("parsing {name}"))?;
-        let Builder { options, values } = p.d;
+        let Builder {
+            mut options,
+            values,
+        } = p.d;
+        disambiguate(&mut options);
         if options.is_empty() {
             bail!("{name}: the engine offered no options");
         }
@@ -385,6 +390,9 @@ struct Parser<'a> {
     db: &'a CardDb,
     player: u8,
     d: Builder,
+    /// Material index of the last card read with `loc_info` (its position
+    /// field); only meaningful when that card is Xyz material.
+    overlay_index: u32,
 }
 
 /// How a card's location is laid out in a message.
@@ -409,14 +417,24 @@ impl Parser<'_> {
         let id = CardId(self.r.u32()?);
         let controller = self.r.u8()?;
         let (location, sequence) = match loc {
-            Loc::Seq32 => (u32::from(self.r.u8()?), self.r.u32()?),
-            Loc::Seq8 => (u32::from(self.r.u8()?), u32::from(self.r.u8()?)),
+            Loc::Seq32 => {
+                self.overlay_index = 0;
+                (u32::from(self.r.u8()?), self.r.u32()?)
+            }
+            Loc::Seq8 => {
+                self.overlay_index = 0;
+                (u32::from(self.r.u8()?), u32::from(self.r.u8()?))
+            }
             Loc::Info => {
                 let l = (u32::from(self.r.u8()?), self.r.u32()?);
-                self.r.u32()?; // position
+                // For Xyz material, the position field is the material index.
+                self.overlay_index = self.r.u32()?;
                 l
             }
-            Loc::Loc32 => (self.r.u32()?, self.r.u32()?),
+            Loc::Loc32 => {
+                self.overlay_index = 0;
+                (self.r.u32()?, self.r.u32()?)
+            }
         };
         Ok(CardRef {
             id,
@@ -430,11 +448,15 @@ impl Parser<'_> {
         card_name(self.db, id)
     }
 
-    /// "Alpha (opponent's Monster Zone 2)"
+    /// "Alpha (opponent's Monster Zone 2)". Call right after reading the
+    /// card, while `overlay_index` still belongs to it.
     fn card_label(&self, c: &CardRef) -> String {
         format!("{} ({})", self.name(c.id), self.place(c))
     }
 
+    /// Where a card is, 1-based: "hand 3", "GY 7", "Monster Zone 2",
+    /// "material 1 of Monster Zone 3", prefixed "opponent's " when the
+    /// opponent controls it.
     fn place(&self, c: &CardRef) -> String {
         let whose = if c.controller == self.player {
             ""
@@ -442,26 +464,23 @@ impl Parser<'_> {
             "opponent's "
         };
         let seq = c.sequence + 1;
-        let loc = c.location;
-        let what = if loc & sys::LOCATION_OVERLAY != 0 {
-            "material".to_string()
-        } else if loc == sys::LOCATION_MZONE {
-            format!("Monster Zone {seq}")
-        } else if loc == sys::LOCATION_SZONE {
-            match c.sequence {
-                5 => "Field Zone".to_string(),
-                _ => format!("Spell & Trap Zone {seq}"),
-            }
+        let zone = |loc: u32| match loc {
+            sys::LOCATION_MZONE => format!("Monster Zone {seq}"),
+            sys::LOCATION_SZONE if c.sequence == 5 => "Field Zone".to_string(),
+            sys::LOCATION_SZONE => format!("Spell & Trap Zone {seq}"),
+            sys::LOCATION_DECK => format!("Deck {seq}"),
+            sys::LOCATION_HAND => format!("hand {seq}"),
+            sys::LOCATION_GRAVE => format!("GY {seq}"),
+            sys::LOCATION_REMOVED => format!("banished {seq}"),
+            sys::LOCATION_EXTRA => format!("Extra Deck {seq}"),
+            other => format!("location {other:#x} {seq}"),
+        };
+        let what = if c.location & sys::LOCATION_OVERLAY != 0 {
+            // Material sits under the monster in the zone its host occupies.
+            let host = zone(c.location & !sys::LOCATION_OVERLAY);
+            format!("material {} of {host}", self.overlay_index + 1)
         } else {
-            match loc {
-                sys::LOCATION_DECK => "Deck",
-                sys::LOCATION_HAND => "hand",
-                sys::LOCATION_GRAVE => "GY",
-                sys::LOCATION_REMOVED => "banished",
-                sys::LOCATION_EXTRA => "Extra Deck",
-                _ => "unknown place",
-            }
-            .to_string()
+            zone(c.location)
         };
         format!("{whose}{what}")
     }
@@ -480,7 +499,7 @@ impl Parser<'_> {
         } else {
             format!("{} ({})", self.name(c.id), self.desc(desc))
         };
-        format!("{verb} {what} [{}]", self.place(c))
+        format!("{verb} {what} ({})", self.place(c))
     }
 
     fn parse(&mut self, kind: u8, known: &[CardId]) -> Result<Parsed> {
@@ -492,7 +511,7 @@ impl Parser<'_> {
                 let desc = self.r.u64()?;
                 let yes = self.effect_label("Use", &c, desc);
                 self.d.push(Action::Yes, Some(c), yes, 1);
-                let no = format!("Don't use {}", self.name(c.id));
+                let no = format!("Don't use {}", self.card_label(&c));
                 self.d.push(Action::No, Some(c), no, 0);
                 Ok((DecisionKind::EffectYesNo, Rule::Single, 1, 1))
             }
@@ -601,7 +620,7 @@ impl Parser<'_> {
             let n = self.r.count(7)?;
             for s in 0..n {
                 let c = self.card(loc)?;
-                let label = format!("{verb} {}", self.name(c.id));
+                let label = format!("{verb} {}", self.card_label(&c));
                 self.d
                     .push(action.clone(), Some(c), label, idle_value(t, s));
             }
@@ -641,9 +660,9 @@ impl Parser<'_> {
         for s in 0..n {
             let c = self.card(Loc::Seq8)?;
             let direct = self.r.u8()? != 0;
-            let mut label = format!("Attack with {}", self.name(c.id));
+            let mut label = format!("Attack with {}", self.card_label(&c));
             if direct {
-                label.push_str(" (can attack directly)");
+                label.push_str(", can attack directly");
             }
             self.d
                 .push(Action::Attack, Some(c), label, idle_value(1, s));
@@ -744,9 +763,9 @@ impl Parser<'_> {
         for i in 0..n {
             let c = self.card(Loc::Seq32)?;
             let release = self.r.u8()?;
-            let mut label = format!("Tribute {}", self.name(c.id));
+            let mut label = format!("Tribute {}", self.card_label(&c));
             if release != 1 {
-                label.push_str(&format!(" (counts as {release})"));
+                label.push_str(&format!(", counts as {release}"));
             }
             self.d.push(Action::Pick, Some(c), label, i as i64);
             params.push(u32::from(release));
@@ -882,6 +901,19 @@ impl Parser<'_> {
             );
         }
         Ok((DecisionKind::AnnounceCard, Rule::Single, 1, 1))
+    }
+}
+
+/// Makes every label in a Decision distinct: options that still share a
+/// label (the same effect of the same card twice, say) get " #2", " #3"...
+fn disambiguate(options: &mut [DecisionOption]) {
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for o in options.iter_mut() {
+        let n = seen.entry(o.label.clone()).or_default();
+        *n += 1;
+        if *n > 1 {
+            o.label = format!("{} #{n}", o.label);
+        }
     }
 }
 
