@@ -32,6 +32,14 @@ _Avoid_: Test suite, meta set, pool
 One game of Yu-Gi-Oh between two decks, ending in a win, loss or draw.
 _Avoid_: Game, match, run
 
+**Duel Session**:
+One in-progress **Duel** translated from raw engine messages into pending Decisions, board state, and a final outcome.
+_Avoid_: Loop, runner, state machine
+
+**Duel Record**:
+The single-writer, end-once JSONL chronicle of one **Duel** (CLI metadata, start, every Decision, and one ending line), owning turn and decision counts.
+_Avoid_: Transcript, log writer, audit trail
+
 **Pilot**:
 Whatever makes the in-duel decisions for one side of a **Duel**. A **Build**'s win rate is only measured in **Duels** where both sides have the same **Pilot**.
 _Avoid_: Player, bot, agent, AI
