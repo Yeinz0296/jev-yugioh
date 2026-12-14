@@ -4,6 +4,7 @@ pub mod budget;
 pub mod client;
 pub mod estimate;
 pub mod fake;
+pub mod questions;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
