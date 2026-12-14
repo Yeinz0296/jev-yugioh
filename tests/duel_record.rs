@@ -37,6 +37,9 @@ fn writes_run_start_decisions_and_single_end() {
         second: PathBuf::from("b.ydk"),
         seed: 7,
         pilots: ["greedy".into(), "greedy".into()],
+        profile: None,
+        model: None,
+        cap_usd: None,
     };
     let start = DuelStart {
         seed: 7,
@@ -101,6 +104,9 @@ fn writes_run_start_decisions_and_single_end() {
         lines[0]["run"]["pilots"],
         serde_json::json!(["greedy", "greedy"])
     );
+    assert!(lines[0]["run"].get("profile").is_none());
+    assert!(lines[0]["run"].get("model").is_none());
+    assert!(lines[0]["run"].get("cap_usd").is_none());
 
     assert_eq!(lines[1]["duel_start"]["seed"], 7);
     assert_eq!(
@@ -154,4 +160,30 @@ fn drop_without_finish_writes_fallback_duel_end() {
     assert!(lines[1]["duel_end"]["outcome"].get("Aborted").is_some());
     assert_eq!(lines[1]["duel_end"]["turns"], 4);
     assert_eq!(lines[1]["duel_end"]["decisions"], 0);
+}
+
+#[test]
+fn writes_jev_run_meta_fields_when_present() {
+    let run = RunMeta {
+        first: PathBuf::from("a.ydk"),
+        second: PathBuf::from("b.ydk"),
+        seed: 9,
+        pilots: ["jev".into(), "greedy".into()],
+        profile: Some("casual".into()),
+        model: Some("jev-1.14.0".into()),
+        cap_usd: Some(0.10),
+    };
+    let start = DuelStart {
+        seed: 9,
+        deck_sizes: [(40, 0), (40, 0)],
+        pilots: ["jev".into(), "greedy".into()],
+    };
+    let record = DuelRecord::start(Vec::new(), Some(&run), &start).unwrap();
+    let (_, buf) = record.finish(DuelOutcome::Draw, 1).unwrap();
+    let first: Value =
+        serde_json::from_str(std::str::from_utf8(&buf).unwrap().lines().next().unwrap()).unwrap();
+    assert_eq!(first["run"]["pilots"], serde_json::json!(["jev", "greedy"]));
+    assert_eq!(first["run"]["profile"], "casual");
+    assert_eq!(first["run"]["model"], "jev-1.14.0");
+    assert_eq!(first["run"]["cap_usd"], 0.10);
 }

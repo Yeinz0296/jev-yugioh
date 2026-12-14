@@ -178,6 +178,7 @@ fn fake_jev_from_jsonl_and_repeats_last() {
 
 #[test]
 fn estimate_duel_cost_scales_with_jev_sides() {
+    assert_eq!(EST_CALLS_PER_SIDE, 50);
     assert_eq!(duel_cost_usd(0), 0.0);
     let one = (EST_CALLS_PER_SIDE * EST_TOKENS_PER_CALL) as f64 * USD_PER_INPUT_TOKEN;
     assert!((duel_cost_usd(1) - one).abs() < 1e-12);

@@ -13,6 +13,9 @@ pub struct RunMeta {
     pub second: PathBuf,
     pub seed: u64,
     pub pilots: [String; 2],
+    pub profile: Option<String>,
+    pub model: Option<String>,
+    pub cap_usd: Option<f64>,
 }
 
 /// Header written as the `"duel_start"` line.
@@ -55,15 +58,22 @@ impl<W: Write> DuelRecord<W> {
     pub fn start(writer: W, run: Option<&RunMeta>, start: &DuelStart) -> io::Result<Self> {
         let mut lw = LineWriter::new(writer);
         if let Some(meta) = run {
-            write_json_line(
-                &mut lw,
-                &json!({"run": {
-                    "first": meta.first,
-                    "second": meta.second,
-                    "seed": meta.seed,
-                    "pilots": &meta.pilots,
-                }}),
-            )?;
+            let mut run_obj = json!({
+                "first": meta.first,
+                "second": meta.second,
+                "seed": meta.seed,
+                "pilots": &meta.pilots,
+            });
+            if let Some(profile) = &meta.profile {
+                run_obj["profile"] = json!(profile);
+            }
+            if let Some(model) = &meta.model {
+                run_obj["model"] = json!(model);
+            }
+            if let Some(cap_usd) = meta.cap_usd {
+                run_obj["cap_usd"] = json!(cap_usd);
+            }
+            write_json_line(&mut lw, &json!({"run": run_obj}))?;
         }
         write_json_line(
             &mut lw,

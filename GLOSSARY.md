@@ -48,6 +48,10 @@ _Avoid_: Player, bot, agent, AI
 The settings chosen before a run for how a **Pilot** plays: how often it takes a less likely move (**Temperature**) and what it is allowed to remember (**Memory**). A **Sharp** profile has both at zero; a **Casual** profile does not.
 _Avoid_: Difficulty, skill level, persona
 
+**Natural error**:
+A **Pilot Profile** setting: the chance a **Pilot** makes a random legal move instead of its intended one.
+_Avoid_: blunder, noise
+
 **Build Score**:
 A **Build**'s win rate across its **Gauntlet** when played with a **Sharp** **Pilot Profile**; the number the deck search maximises.
 _Avoid_: Rating, fitness, strength
