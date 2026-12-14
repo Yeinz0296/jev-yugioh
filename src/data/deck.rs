@@ -39,18 +39,24 @@ impl ScriptDir {
         ScriptDir { root: root.into() }
     }
 
-    pub fn has_script(&self, id: CardId) -> bool {
-        self.root
-            .join("official")
-            .join(format!("c{}.lua", id.0))
-            .is_file()
+    fn resolve(&self, name: &str) -> Option<PathBuf> {
+        [
+            self.root.join(name),
+            self.root.join("official").join(name),
+            self.root.join("pre-release").join(name),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
     }
 
-    /// Reads a script by file name, looking in the root and then `official/`.
+    pub fn has_script(&self, id: CardId) -> bool {
+        self.resolve(&format!("c{}.lua", id.0)).is_some()
+    }
+
+    /// Reads a script by file name, looking in the root, then `official/`, then
+    /// `pre-release/`.
     pub fn read(&self, name: &str) -> Option<Vec<u8>> {
-        std::fs::read(self.root.join(name))
-            .or_else(|_| std::fs::read(self.root.join("official").join(name)))
-            .ok()
+        std::fs::read(self.resolve(name)?).ok()
     }
 }
 

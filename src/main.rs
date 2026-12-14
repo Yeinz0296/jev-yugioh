@@ -143,7 +143,7 @@ fn load_deck(path: &Path) -> Result<Deck> {
 
 fn duel(args: DuelArgs) -> Result<i32> {
     let decks = [load_deck(&args.first)?, load_deck(&args.second)?];
-    let db = CardDb::open(&args.data.join("cards.cdb")).context("opening the card database")?;
+    let db = CardDb::open_dir(&args.data).context("opening the card database")?;
     if !args.scripts.join("constant.lua").is_file() {
         bail!(
             "{} is not a card scripts directory (no constant.lua); pass --scripts",

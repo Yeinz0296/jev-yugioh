@@ -312,3 +312,42 @@ fn unknown_side_deck_card_is_still_reported() {
         .check(&e.db, &e.banlist, &e.scripts)
         .contains(&DeckProblem::UnknownCard(CardId(999_999))));
 }
+
+#[test]
+fn script_dir_finds_pre_release_scripts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("scripts");
+    std::fs::create_dir_all(root.join("official")).unwrap();
+    std::fs::create_dir_all(root.join("pre-release")).unwrap();
+    std::fs::write(root.join("pre-release").join("c123.lua"), b"-- pre-release").unwrap();
+    std::fs::write(root.join("c456.lua"), b"-- root").unwrap();
+    std::fs::write(root.join("official").join("c456.lua"), b"-- official").unwrap();
+    std::fs::write(root.join("official").join("c789.lua"), b"-- official").unwrap();
+    std::fs::write(root.join("pre-release").join("c789.lua"), b"-- pre-release").unwrap();
+
+    let scripts = ScriptDir::new(&root);
+    assert!(scripts.has_script(CardId(123)));
+    assert_eq!(scripts.read("c123.lua").unwrap(), b"-- pre-release");
+    // Search order: root, then official/, then pre-release/.
+    assert!(scripts.has_script(CardId(456)));
+    assert_eq!(scripts.read("c456.lua").unwrap(), b"-- root");
+    assert!(scripts.has_script(CardId(789)));
+    assert_eq!(scripts.read("c789.lua").unwrap(), b"-- official");
+}
+
+#[test]
+#[ignore = "needs synced data/ (cards.cdb + cdb/) and vendor/CardScripts; run with -- --ignored"]
+fn recent_meta_deck_is_playable() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let db = CardDb::open_dir(&root.join("data")).unwrap();
+    let scripts = ScriptDir::new(root.join("vendor/CardScripts"));
+    let text = std::fs::read_to_string(root.join("data/meta_decks.jsonl")).unwrap();
+    let first_line = text.lines().next().expect("meta_decks.jsonl is non-empty");
+    let meta: jev_yugioh::data::meta_decks::MetaDeck = serde_json::from_str(first_line).unwrap();
+    let problems = meta.deck.check_playable(&db, &scripts);
+    assert!(
+        problems.is_empty(),
+        "Meta Deck 0 ({}) not playable: {problems:?}",
+        meta.name
+    );
+}

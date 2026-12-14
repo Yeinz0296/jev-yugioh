@@ -59,3 +59,56 @@ fn counts_and_missing_text_rows() {
     assert_eq!(db.get(CardId(300)).unwrap().name, "");
     assert!(db.get(CardId(999)).is_none());
 }
+
+fn write_mini_cdb(path: &std::path::Path, rows: &[(u32, &str)]) {
+    let c = Connection::open(path).unwrap();
+    c.execute_batch(
+        "CREATE TABLE datas(id integer primary key, ot integer, alias integer, setcode integer,
+            type integer, atk integer, def integer, level integer, race integer, attribute integer, category integer);
+         CREATE TABLE texts(id integer primary key, name text, desc text);",
+    )
+    .unwrap();
+    for &(id, name) in rows {
+        c.execute(
+            "INSERT INTO datas VALUES (?1, 3, 0, 0, 33, 1000, 1000, 4, 1, 1, 0)",
+            [id],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO texts(id, name, desc) VALUES (?1, ?2, 'text')",
+            rusqlite::params![id, name],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn open_dir_merges_extra_databases_and_keeps_cards_cdb_first() {
+    let dir = tempfile::tempdir().unwrap();
+    write_mini_cdb(
+        &dir.path().join("cards.cdb"),
+        &[(100, "Main Version"), (200, "Only Main")],
+    );
+    // Works when cdb/ is missing.
+    let db = CardDb::open_dir(dir.path()).unwrap();
+    assert_eq!(db.len(), 2);
+
+    let cdb_dir = dir.path().join("cdb");
+    std::fs::create_dir_all(&cdb_dir).unwrap();
+    write_mini_cdb(
+        &cdb_dir.join("a.cdb"),
+        &[(100, "Override Attempt"), (300, "From A"), (400, "A First")],
+    );
+    write_mini_cdb(
+        &cdb_dir.join("x.cdb"),
+        &[(400, "X Second"), (500, "Only Extra")],
+    );
+
+    let db = CardDb::open_dir(dir.path()).unwrap();
+    assert_eq!(db.len(), 5);
+    assert_eq!(db.get(CardId(100)).unwrap().name, "Main Version");
+    assert_eq!(db.get(CardId(200)).unwrap().name, "Only Main");
+    assert_eq!(db.get(CardId(300)).unwrap().name, "From A");
+    assert_eq!(db.get(CardId(400)).unwrap().name, "A First");
+    assert_eq!(db.get(CardId(500)).unwrap().name, "Only Extra");
+}
