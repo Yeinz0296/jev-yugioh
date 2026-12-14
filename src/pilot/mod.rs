@@ -4,11 +4,11 @@ mod greedy;
 
 pub use greedy::GreedyPilot;
 
+use crate::engine::board::Board;
 use crate::engine::decision::Decision;
 use anyhow::Result;
 
-/// What a Pilot sees when it is asked to decide. Milestone 2 extends this
-/// with zones and card text.
+/// What a Pilot sees when it is asked to decide.
 #[derive(Debug, Clone, Copy)]
 pub struct DecisionView<'a> {
     pub decision: &'a Decision,
@@ -18,6 +18,8 @@ pub struct DecisionView<'a> {
     pub life_points: [i32; 2],
     /// The player the Pilot sits as.
     pub me: u8,
+    pub board: &'a Board,
+    pub prompt: Option<&'a str>,
 }
 
 /// A Pilot's answer: indices into `decision.options`, in order.

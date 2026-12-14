@@ -2,6 +2,7 @@
 //! `vendor/ygopro-core/playerop.cpp`).
 
 use jev_yugioh::data::cards::{CardDb, CardId};
+use jev_yugioh::engine::board::Board;
 use jev_yugioh::engine::decision::{Action, Decision};
 use jev_yugioh::engine::RawMessage;
 use jev_yugioh::pilot::{DecisionView, GreedyPilot, Pilot};
@@ -75,12 +76,15 @@ fn ask(msg: &RawMessage) -> (Decision, Vec<usize>) {
     let db = mini_db(dir.path());
     let decision = Decision::parse(msg, &db, &KNOWN).unwrap().unwrap();
     let mut pilot = GreedyPilot::new(&db);
+    let board = Board::default();
     let view = DecisionView {
         decision: &decision,
         turn: 1,
         phase: 0,
         life_points: [8000, 8000],
         me: decision.player,
+        board: &board,
+        prompt: None,
     };
     let choice = pilot.decide(&view).unwrap();
     // The answer must be one the engine would accept.

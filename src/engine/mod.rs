@@ -1,5 +1,6 @@
 //! Running Duels inside ocgcore. All FFI lives in `ffi_duel`; this module is safe code.
 
+pub mod board;
 pub mod decision;
 mod ffi_duel;
 pub(crate) mod reader;
@@ -11,6 +12,7 @@ use crate::data::deck::{Deck, ScriptDir};
 use anyhow::{bail, Result};
 use std::fmt;
 
+pub use board::{Board, CardState, Side};
 pub use ffi_duel::EngineDuel;
 pub use scripted::{ScriptedEngine, ScriptedStep};
 pub use threaded::ThreadedEngine;
@@ -51,6 +53,7 @@ pub trait DuelEngine {
     fn process(&mut self) -> Result<Vec<RawMessage>, EngineError>;
     fn respond(&mut self, bytes: &[u8]);
     fn is_ended(&self) -> bool;
+    fn board(&mut self) -> Result<Board, EngineError>;
 }
 
 /// Everything needed to start one Duel.

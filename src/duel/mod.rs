@@ -69,7 +69,7 @@ pub fn play_duel_with_engine<E: DuelEngine, W: Write>(
                 record.note_turn(session.turn());
                 break outcome;
             }
-            Ok(Step::Pending(pending)) => {
+            Ok(Step::Pending(mut pending)) => {
                 record.note_turn(pending.turn());
                 if record.decisions() >= DECISION_CAP {
                     break DuelOutcome::Aborted {
@@ -81,7 +81,20 @@ pub fn play_duel_with_engine<E: DuelEngine, W: Write>(
                 let (picks, confidence, forced) = if let Some(picks) = pending.decision().forced() {
                     (picks, None, true)
                 } else {
-                    let view = pending.view();
+                    let board = match pending.board() {
+                        Ok(b) => b,
+                        Err(EngineError::Timeout) => {
+                            break DuelOutcome::Aborted {
+                                reason: "engine timeout".into(),
+                            };
+                        }
+                        Err(EngineError::Other(e)) => {
+                            break DuelOutcome::Aborted {
+                                reason: format!("board error: {e:#}"),
+                            };
+                        }
+                    };
+                    let view = pending.view(&board);
                     match pilot.decide(&view) {
                         Ok(c) => (c.picks, c.confidence, false),
                         Err(e) => {

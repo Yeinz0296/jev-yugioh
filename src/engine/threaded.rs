@@ -1,7 +1,7 @@
 //! Isolates a [`DuelEngine`] on a worker thread so startup and each `process`
 //! call are bounded by `recv_timeout` while idle/Pilot time is ignored.
 
-use super::{DuelEngine, DuelSetup, EngineDuel, EngineError, RawMessage};
+use super::{Board, DuelEngine, DuelSetup, EngineDuel, EngineError, RawMessage};
 use crate::data::cards::CardDb;
 use crate::data::deck::{Deck, ScriptDir};
 use anyhow::{anyhow, Result};
@@ -12,6 +12,7 @@ use std::time::Duration;
 enum Cmd {
     Process(mpsc::Sender<Result<(Vec<RawMessage>, bool), EngineError>>),
     Respond(Vec<u8>),
+    Board(mpsc::Sender<Result<Board, EngineError>>),
 }
 
 /// Runs a [`DuelEngine`] on a dedicated worker thread with per-call `recv_timeout`.
@@ -108,6 +109,11 @@ fn run_worker<E: DuelEngine>(
                 }
             }
             Cmd::Respond(bytes) => engine.respond(&bytes),
+            Cmd::Board(reply_tx) => {
+                if reply_tx.send(engine.board()).is_err() {
+                    return;
+                }
+            }
         }
     }
 }
@@ -145,5 +151,25 @@ impl DuelEngine for ThreadedEngine {
 
     fn is_ended(&self) -> bool {
         self.ended
+    }
+
+    fn board(&mut self) -> Result<Board, EngineError> {
+        if self.timed_out {
+            return Err(EngineError::Timeout);
+        }
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if self.cmd_tx.send(Cmd::Board(reply_tx)).is_err() {
+            return Err(EngineError::Other(anyhow!("engine worker disconnected")));
+        }
+        match reply_rx.recv_timeout(self.timeout) {
+            Ok(res) => res,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.timed_out = true;
+                Err(EngineError::Timeout)
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(EngineError::Other(anyhow!("engine worker exited")))
+            }
+        }
     }
 }

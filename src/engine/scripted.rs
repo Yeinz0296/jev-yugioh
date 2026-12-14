@@ -1,6 +1,6 @@
 //! Offline scripted [`DuelEngine`] for tests.
 
-use super::{DuelEngine, EngineError, RawMessage};
+use super::{Board, DuelEngine, EngineError, RawMessage};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -48,6 +48,7 @@ pub struct ScriptedEngine {
     steps: VecDeque<ScriptedStep>,
     ended: bool,
     responses: Arc<Mutex<Vec<Vec<u8>>>>,
+    board: Board,
 }
 
 impl ScriptedEngine {
@@ -56,11 +57,17 @@ impl ScriptedEngine {
             steps: steps.into(),
             ended: false,
             responses: Arc::new(Mutex::new(Vec::new())),
+            board: Board::default(),
         }
     }
 
     pub fn from_batches(batches: Vec<Vec<RawMessage>>) -> Self {
         Self::new(batches.into_iter().map(ScriptedStep::ok).collect())
+    }
+
+    pub fn with_board(mut self, board: Board) -> Self {
+        self.board = board;
+        self
     }
 
     /// Shared handle to every byte slice passed to [`DuelEngine::respond`].
@@ -91,5 +98,9 @@ impl DuelEngine for ScriptedEngine {
 
     fn is_ended(&self) -> bool {
         self.ended
+    }
+
+    fn board(&mut self) -> Result<Board, EngineError> {
+        Ok(self.board.clone())
     }
 }

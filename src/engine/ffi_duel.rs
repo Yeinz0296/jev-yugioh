@@ -2,6 +2,7 @@
 //! the invariant it relies on.
 #![allow(unsafe_code)]
 
+use super::board::Board;
 use super::decision::decision_message_name;
 use super::{split_messages, DuelEngine, DuelSetup, EngineError, RawMessage};
 use crate::data::cards::{CardDb, CardId};
@@ -253,6 +254,29 @@ impl<'a> EngineDuel<'a> {
         };
     }
 
+    /// Returns the raw query buffer for `(player, location, flags)` from
+    /// `OCG_DuelQueryLocation`, copied out before returning.
+    pub fn query_location(&self, player: u8, location: u32, flags: u32) -> Vec<u8> {
+        let info = sys::OCG_QueryInfo {
+            flags,
+            con: player,
+            loc: location,
+            seq: 0,
+            overlay_seq: 0,
+        };
+        let mut len: u32 = 0;
+        // SAFETY: `self.duel` is live and `EngineDuel` is `!Sync`, so no
+        // concurrent call mutates ocgcore's internal query buffer; we copy
+        // `len` bytes out into an owned `Vec<u8>` before returning.
+        let ptr = unsafe { sys::OCG_DuelQueryLocation(self.duel.as_ptr(), &mut len, &info) };
+        if ptr.is_null() || len == 0 {
+            return Vec::new();
+        }
+        // SAFETY: ocgcore returns its internal buffer of `len` bytes, valid
+        // until the next call into the duel.
+        unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) }.to_vec()
+    }
+
     pub fn is_ended(&self) -> bool {
         self.ended
     }
@@ -274,6 +298,10 @@ impl DuelEngine for EngineDuel<'_> {
 
     fn is_ended(&self) -> bool {
         EngineDuel::is_ended(self)
+    }
+
+    fn board(&mut self) -> std::result::Result<Board, EngineError> {
+        Board::read(self).map_err(EngineError::Other)
     }
 }
 

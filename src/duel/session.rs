@@ -5,7 +5,7 @@ use super::DuelOutcome;
 use crate::data::cards::{CardDb, CardId};
 use crate::engine::decision::Decision;
 use crate::engine::reader::Reader;
-use crate::engine::{DuelEngine, EngineError, RawMessage};
+use crate::engine::{Board, DuelEngine, EngineError, RawMessage};
 use crate::pilot::DecisionView;
 use anyhow::Result;
 use ocg_sys as sys;
@@ -260,13 +260,19 @@ impl<E: DuelEngine> Pending<'_, E> {
         self.is_retry
     }
 
-    pub fn view(&self) -> DecisionView<'_> {
+    pub fn board(&mut self) -> Result<Board, EngineError> {
+        self.engine.board()
+    }
+
+    pub fn view<'b>(&'b self, board: &'b Board) -> DecisionView<'b> {
         DecisionView {
             decision: self.decision,
             turn: self.turn,
             phase: self.phase,
             life_points: self.life_points,
             me: self.decision.player,
+            board,
+            prompt: None,
         }
     }
 

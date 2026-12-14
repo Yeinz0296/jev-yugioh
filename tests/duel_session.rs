@@ -1,5 +1,6 @@
-use jev_yugioh::data::cards::CardDb;
+use jev_yugioh::data::cards::{CardDb, CardId};
 use jev_yugioh::duel::{DuelOutcome, DuelSession, SessionError, Step};
+use jev_yugioh::engine::board::{Board, CardState};
 use jev_yugioh::engine::decision::DecisionKind;
 use jev_yugioh::engine::scripted::{ScriptedEngine, ScriptedStep};
 use jev_yugioh::engine::threaded::ThreadedEngine;
@@ -69,11 +70,14 @@ fn tracks_turn_phase_and_life_points() {
     assert_eq!(pending.phase(), 0x0004);
     assert_eq!(pending.life_points(), [6600, 4500]);
     assert!(!pending.is_retry());
-    let view = pending.view();
+    let board = Board::default();
+    let view = pending.view(&board);
     assert_eq!(view.turn, 1);
     assert_eq!(view.phase, 0x0004);
     assert_eq!(view.life_points, [6600, 4500]);
     assert_eq!(view.me, pending.decision().player);
+    assert_eq!(view.board, &board);
+    assert!(view.prompt.is_none());
 }
 
 #[test]
@@ -267,4 +271,35 @@ fn threaded_engine_ignores_idle_time_and_times_out_slow_process() {
         Ok(ScriptedEngine::new(vec![]))
     });
     assert!(matches!(slow_start, Err(EngineError::Timeout)));
+}
+
+#[test]
+fn pending_board_reads_through_engine_and_threaded_adapter() {
+    let (_dir, db) = empty_db();
+    let mut expected = Board::default();
+    expected.players[0].hand.push(Some(CardState {
+        id: CardId(89631139),
+        position: 0,
+        attack: 3000,
+        defense: 2500,
+        materials: 0,
+        public: false,
+    }));
+
+    let board_for_worker = expected.clone();
+    let engine = ThreadedEngine::spawn(Duration::from_millis(200), move || {
+        Ok(
+            ScriptedEngine::from_batches(vec![vec![fixture("select_yesno_34045.bin")]])
+                .with_board(board_for_worker),
+        )
+    })
+    .unwrap();
+    let mut session = DuelSession::new(engine, &db, vec![]);
+
+    let Step::Pending(mut pending) = session.next().unwrap() else {
+        panic!("expected Pending");
+    };
+    let got = pending.board().unwrap();
+    assert_eq!(got, expected);
+    assert_eq!(pending.view(&got).board, &expected);
 }
