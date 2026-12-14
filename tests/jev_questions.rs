@@ -1,12 +1,15 @@
 use jev_yugioh::data::cards::{CardDb, CardId};
+use jev_yugioh::data::deck::{Deck, ScriptDir};
+use jev_yugioh::duel::{DuelSession, Step};
 use jev_yugioh::engine::board::{Board, CardState, Side};
-use jev_yugioh::engine::decision::Decision;
-use jev_yugioh::engine::RawMessage;
+use jev_yugioh::engine::decision::{Decision, DecisionKind};
+use jev_yugioh::engine::labels;
+use jev_yugioh::engine::{DuelSetup, EngineDuel, RawMessage};
 use jev_yugioh::jev::questions::{
     choice_probs, final_request, noul_probs, plan, state, Plan, Recall, DO_NOTHING_KEY,
 };
 use jev_yugioh::jev::{worst_case_tokens, JevRequest, JevResponse};
-use jev_yugioh::pilot::DecisionView;
+use jev_yugioh::pilot::{DecisionView, GreedyPilot, Pilot};
 use ocg_sys as sys;
 use rusqlite::Connection;
 use serde_json::{json, Map};
@@ -535,4 +538,136 @@ fn every_request_fits_limits() {
         checked += 1;
     }
     assert!(checked >= 15, "expected captured fixtures, found {checked}");
+}
+
+#[test]
+fn pendulum_zone_only_for_faceup_pendulum_monster() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cards.cdb");
+    let c = Connection::open(&path).unwrap();
+    let pend = sys::TYPE_MONSTER | sys::TYPE_EFFECT | sys::TYPE_PENDULUM;
+    c.execute_batch(&format!(
+        "CREATE TABLE datas(id integer primary key, ot integer, alias integer, setcode integer,
+            type integer, atk integer, def integer, level integer, race integer, attribute integer, category integer);
+         CREATE TABLE texts(id integer primary key, name text, desc text);
+         INSERT INTO datas VALUES (100, 3, 0, 0, {}, 0, 0, 0, 0, 0, 0);
+         INSERT INTO datas VALUES (101, 3, 0, 0, {}, 1800, 1200, 4, 1, 1, 0);
+         INSERT INTO texts VALUES (100, 'Infinite Impermanence', '');
+         INSERT INTO texts VALUES (101, 'Stargazer Magician', '');",
+        sys::TYPE_TRAP,
+        pend,
+    ))
+    .unwrap();
+    let db = CardDb::open(&path).unwrap();
+
+    let mut board = Board::default();
+    board.players[0].spells = vec![
+        Some(card(100, sys::POS_FACEDOWN_DEFENSE, false)),
+        None,
+        None,
+        None,
+        Some(card(101, sys::POS_FACEUP_ATTACK, true)),
+    ];
+    board.players[1].spells = vec![
+        Some(card(101, sys::POS_FACEDOWN_DEFENSE, false)),
+        None,
+        None,
+        None,
+        Some(card(100, sys::POS_FACEUP_ATTACK, true)),
+    ];
+
+    let d = select_card_decision(&db, &[100], false, 1, 1);
+    let st = state(&view_for(&d, &board, None), &db, Recall::FULL);
+    let my_field = st["your_field"].as_array().unwrap();
+    assert_eq!(my_field[0]["zone"], "Spell & Trap Zone 1");
+    assert_eq!(
+        my_field[1]["zone"],
+        "Spell & Trap Zone 5 (right Pendulum Zone)"
+    );
+
+    let opp_field = st["opponent_field"].as_array().unwrap();
+    assert_eq!(opp_field[0]["zone"], "Spell & Trap Zone 1");
+    assert_eq!(opp_field[0]["name"], "face-down card");
+    assert_eq!(opp_field[1]["zone"], "Spell & Trap Zone 5");
+}
+
+#[test]
+#[ignore = "needs data/cards.cdb and vendor/CardScripts; run with cargo test --release -- --ignored"]
+fn real_duel_your_hand_matches_idle_command_options() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let db = CardDb::open(&root.join("data/cards.cdb")).unwrap();
+    let scripts = ScriptDir::new(root.join("vendor/CardScripts"));
+    let text = std::fs::read_to_string(root.join("tests/fixtures/vanilla.ydk")).unwrap();
+    let deck0 = Deck::from_ydk(&text).unwrap();
+    let mut deck1 = deck0.clone();
+    deck1.main.reverse();
+    let known: Vec<CardId> = deck0.main.iter().chain(&deck0.extra).copied().collect();
+
+    let engine = EngineDuel::new(DuelSetup {
+        db: &db,
+        scripts: &scripts,
+        decks: [&deck0, &deck1],
+        seed: 1,
+    })
+    .unwrap();
+    let mut session = DuelSession::new(engine, &db, known);
+    let mut greedy = GreedyPilot::new(&db);
+
+    let mut checked_players = [false, false];
+    for _ in 0..200 {
+        match session.next().unwrap() {
+            Step::Ended(_) => break,
+            Step::Pending(mut pending) => {
+                let board = pending.board().unwrap();
+                let view = pending.view(&board);
+                if view.decision.kind == DecisionKind::IdleCommand {
+                    let me = usize::from(view.me);
+                    let hand_opts: Vec<_> = view
+                        .decision
+                        .options
+                        .iter()
+                        .filter_map(|o| o.card)
+                        .filter(|c| c.controller == view.me && c.location == sys::LOCATION_HAND)
+                        .collect();
+                    if !hand_opts.is_empty() && !checked_players[me] {
+                        let st = state(&view, &db, Recall::FULL);
+                        let your_hand: Vec<&str> = st["your_hand"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|v| v.as_str().unwrap())
+                            .collect();
+                        assert_ne!(
+                            board.players[0].hand, board.players[1].hand,
+                            "hands must differ to detect a swapped player index"
+                        );
+                        for c in &hand_opts {
+                            let seq = c.sequence as usize;
+                            let slot = board.players[me].hand[seq].expect("hand slot occupied");
+                            assert_eq!(slot.id, c.id, "player {me} hand seq {seq} mismatch");
+                            assert_eq!(
+                                your_hand[seq],
+                                labels::card_name(&db, c.id),
+                                "player {me} state.your_hand[{seq}] mismatch"
+                            );
+                        }
+                        checked_players[me] = true;
+                        if checked_players == [true, true] {
+                            break;
+                        }
+                    }
+                }
+                let picks = pending
+                    .decision()
+                    .forced()
+                    .unwrap_or_else(|| greedy.decide(&view).unwrap().picks);
+                pending.answer(&picks).unwrap();
+            }
+        }
+    }
+    assert_eq!(
+        checked_players,
+        [true, true],
+        "expected IdleCommand with hand options for both players"
+    );
 }

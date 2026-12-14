@@ -1,8 +1,12 @@
 //! Pilots: whoever answers the engine's questions in a Duel.
 
 mod greedy;
+mod jev;
+mod profile;
 
 pub use greedy::GreedyPilot;
+pub use jev::JevPilot;
+pub use profile::PilotProfile;
 
 use crate::engine::board::Board;
 use crate::engine::decision::Decision;
@@ -27,6 +31,7 @@ pub struct DecisionView<'a> {
 pub struct Choice {
     pub picks: Vec<usize>,
     pub confidence: Option<f32>,
+    pub note: Option<serde_json::Value>,
 }
 
 pub trait Pilot {

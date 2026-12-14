@@ -165,7 +165,11 @@ fn field_entries(side: &Side, db: &CardDb, hide_non_public: bool) -> Vec<Value> 
             let Some(card) = slot else {
                 continue;
             };
-            let zone = labels::zone_name(loc, seq as u32);
+            let is_facedown = (card.position & sys::POS_FACEDOWN) != 0;
+            let pendulum = !(hide_non_public && !card.public)
+                && !is_facedown
+                && labels::is_pendulum_card(db, card.id);
+            let zone = labels::zone_name(loc, seq as u32, pendulum);
             if hide_non_public && !card.public {
                 out.push(json!({
                     "zone": zone,

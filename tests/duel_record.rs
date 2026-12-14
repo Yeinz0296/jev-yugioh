@@ -46,6 +46,7 @@ fn writes_run_start_decisions_and_single_end() {
 
     let mut record = DuelRecord::start(Vec::new(), Some(&run), &start).unwrap();
     record.note_turn(1);
+    let note = serde_json::json!({"profile": "sharp", "effect": null, "calls": 1});
     record
         .log_decision(&DecisionLog {
             turn: 2,
@@ -56,6 +57,7 @@ fn writes_run_start_decisions_and_single_end() {
             confidence: Some(0.75),
             forced: false,
             prompt: Some("Select the card(s) to Tribute"),
+            note: Some(&note),
         })
         .unwrap();
     record
@@ -68,6 +70,7 @@ fn writes_run_start_decisions_and_single_end() {
             confidence: None,
             forced: false,
             prompt: None,
+            note: None,
         })
         .unwrap();
     assert_eq!(record.decisions(), 2);
@@ -116,10 +119,12 @@ fn writes_run_start_decisions_and_single_end() {
     assert_eq!(lines[2]["picks"], serde_json::json!([0]));
     assert_eq!(lines[2]["confidence"], 0.75);
     assert_eq!(lines[2]["prompt"], "Select the card(s) to Tribute");
+    assert_eq!(lines[2]["note"], note);
     assert!(lines[2].get("forced").is_none());
     assert!(lines[2]["options"].is_array());
 
     assert_eq!(lines[3]["prompt"], Value::Null);
+    assert!(lines[3].get("note").is_none());
 
     assert_eq!(lines[4]["duel_end"]["turns"], 3);
     assert_eq!(lines[4]["duel_end"]["decisions"], 2);

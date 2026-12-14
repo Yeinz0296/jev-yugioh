@@ -145,6 +145,7 @@ impl Pilot for GreedyPilot<'_> {
         Ok(Choice {
             picks: self.pick(view.decision),
             confidence: None,
+            note: None,
         })
     }
 }

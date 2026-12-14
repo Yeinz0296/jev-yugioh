@@ -1,6 +1,7 @@
-use jev_yugioh::data::cards::CardDb;
+use jev_yugioh::data::cards::{CardDb, CardId};
 use jev_yugioh::data::strings::SystemStrings;
-use jev_yugioh::engine::labels::{desc_label, place_zone_label, zone_name};
+use jev_yugioh::engine::decision::CardRef;
+use jev_yugioh::engine::labels::{card_label, desc_label, place_zone_label, zone_name};
 use ocg_sys as sys;
 use rusqlite::Connection;
 
@@ -67,29 +68,80 @@ fn empty_card_string_falls_back() {
 #[test]
 fn emz_and_pendulum_zone_names() {
     assert_eq!(
-        zone_name(sys::LOCATION_MZONE, 5),
+        zone_name(sys::LOCATION_MZONE, 5, false),
         "Extra Monster Zone (left)"
     );
     assert_eq!(
-        zone_name(sys::LOCATION_MZONE, 6),
+        zone_name(sys::LOCATION_MZONE, 6, false),
         "Extra Monster Zone (right)"
     );
     assert_eq!(
-        zone_name(sys::LOCATION_SZONE, 0),
+        zone_name(sys::LOCATION_SZONE, 0, false),
+        "Spell & Trap Zone 1"
+    );
+    assert_eq!(
+        zone_name(sys::LOCATION_SZONE, 4, false),
+        "Spell & Trap Zone 5"
+    );
+    assert_eq!(
+        zone_name(sys::LOCATION_SZONE, 0, true),
         "Spell & Trap Zone 1 (left Pendulum Zone)"
     );
     assert_eq!(
-        zone_name(sys::LOCATION_SZONE, 4),
+        zone_name(sys::LOCATION_SZONE, 4, true),
         "Spell & Trap Zone 5 (right Pendulum Zone)"
     );
     assert_eq!(place_zone_label(5), "Your Extra Monster Zone (left)");
     assert_eq!(place_zone_label(6), "Your Extra Monster Zone (right)");
+    assert_eq!(place_zone_label(8), "Your Spell & Trap Zone 1");
+    assert_eq!(place_zone_label(12), "Your Spell & Trap Zone 5");
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cards.cdb");
+    let c = Connection::open(&path).unwrap();
+    let pendulum_type = sys::TYPE_MONSTER | sys::TYPE_EFFECT | sys::TYPE_PENDULUM;
+    c.execute_batch(&format!(
+        "CREATE TABLE datas(id integer primary key, ot integer, alias integer, setcode integer,
+            type integer, atk integer, def integer, level integer, race integer, attribute integer, category integer);
+         CREATE TABLE texts(id integer primary key, name text, desc text);
+         INSERT INTO datas VALUES (100, 3, 0, 0, {}, 0, 0, 0, 0, 0, 0);
+         INSERT INTO datas VALUES (101, 3, 0, 0, {}, 1800, 1200, 4, 1, 1, 0);
+         INSERT INTO texts VALUES (100, 'Mystical Space Typhoon', '');
+         INSERT INTO texts VALUES (101, 'Stargazer Magician', '');",
+        sys::TYPE_SPELL,
+        pendulum_type,
+    ))
+    .unwrap();
+    let db = CardDb::open(&path).unwrap();
+
+    let spell_ref = CardRef {
+        id: CardId(100),
+        controller: 0,
+        location: sys::LOCATION_SZONE,
+        sequence: 0,
+    };
+    let pend_ref = CardRef {
+        id: CardId(101),
+        controller: 0,
+        location: sys::LOCATION_SZONE,
+        sequence: 0,
+    };
+    let hidden_ref = CardRef {
+        id: CardId(0),
+        controller: 1,
+        location: sys::LOCATION_SZONE,
+        sequence: 4,
+    };
     assert_eq!(
-        place_zone_label(8),
-        "Your Spell & Trap Zone 1 (left Pendulum Zone)"
+        card_label(&db, 0, &spell_ref, 0),
+        "Mystical Space Typhoon (Spell & Trap Zone 1)"
     );
     assert_eq!(
-        place_zone_label(12),
-        "Your Spell & Trap Zone 5 (right Pendulum Zone)"
+        card_label(&db, 0, &pend_ref, 0),
+        "Stargazer Magician (Spell & Trap Zone 1 (left Pendulum Zone))"
+    );
+    assert_eq!(
+        card_label(&db, 0, &hidden_ref, 0),
+        "#0 (opponent's Spell & Trap Zone 5)"
     );
 }

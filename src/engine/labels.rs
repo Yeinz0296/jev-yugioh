@@ -56,17 +56,24 @@ pub fn desc_label(db: &CardDb, desc: u64) -> String {
     }
 }
 
+/// Whether `id` is a Pendulum monster in `db`.
+pub fn is_pendulum_card(db: &CardDb, id: CardId) -> bool {
+    db.get(id).is_some_and(|c| c.kind & sys::TYPE_PENDULUM != 0)
+}
+
 /// Human-readable zone name for `(location, 0-based sequence)`.
-pub fn zone_name(loc: u32, sequence: u32) -> String {
+/// Spell & Trap Zones 1 and 5 are called Pendulum Zones only when `pendulum` is
+/// true (a face-up Pendulum monster occupies the zone).
+pub fn zone_name(loc: u32, sequence: u32, pendulum: bool) -> String {
     let seq = sequence + 1;
     match loc {
         sys::LOCATION_MZONE if sequence == 5 => "Extra Monster Zone (left)".to_string(),
         sys::LOCATION_MZONE if sequence == 6 => "Extra Monster Zone (right)".to_string(),
         sys::LOCATION_MZONE => format!("Monster Zone {seq}"),
-        sys::LOCATION_SZONE if sequence == 0 => {
+        sys::LOCATION_SZONE if sequence == 0 && pendulum => {
             "Spell & Trap Zone 1 (left Pendulum Zone)".to_string()
         }
-        sys::LOCATION_SZONE if sequence == 4 => {
+        sys::LOCATION_SZONE if sequence == 4 && pendulum => {
             "Spell & Trap Zone 5 (right Pendulum Zone)".to_string()
         }
         sys::LOCATION_SZONE if sequence == 5 => "Field Zone".to_string(),
@@ -89,21 +96,21 @@ pub fn place_zone_label(bit: u32) -> String {
     } else {
         sys::LOCATION_SZONE
     };
-    format!("{whose} {}", zone_name(loc, seq))
+    format!("{whose} {}", zone_name(loc, seq, false))
 }
 
 /// Where a card is, 1-based, prefixed `"opponent's "` when the opponent controls it.
-pub fn place_label(player: u8, c: &CardRef, overlay_index: u32) -> String {
+pub fn place_label(db: &CardDb, player: u8, c: &CardRef, overlay_index: u32) -> String {
     let whose = if c.controller == player {
         ""
     } else {
         "opponent's "
     };
     let what = if c.location & sys::LOCATION_OVERLAY != 0 {
-        let host = zone_name(c.location & !sys::LOCATION_OVERLAY, c.sequence);
+        let host = zone_name(c.location & !sys::LOCATION_OVERLAY, c.sequence, false);
         format!("material {} of {host}", overlay_index + 1)
     } else {
-        zone_name(c.location, c.sequence)
+        zone_name(c.location, c.sequence, is_pendulum_card(db, c.id))
     };
     format!("{whose}{what}")
 }
@@ -113,7 +120,7 @@ pub fn card_label(db: &CardDb, player: u8, c: &CardRef, overlay_index: u32) -> S
     format!(
         "{} ({})",
         card_name(db, c.id),
-        place_label(player, c, overlay_index)
+        place_label(db, player, c, overlay_index)
     )
 }
 
@@ -133,7 +140,10 @@ pub fn effect_label(
     } else {
         format!("{} ({})", card_name(db, c.id), desc_label(db, desc))
     };
-    format!("{verb} {what} ({})", place_label(player, c, overlay_index))
+    format!(
+        "{verb} {what} ({})",
+        place_label(db, player, c, overlay_index)
+    )
 }
 
 pub fn sum_value_label(p: u32) -> String {

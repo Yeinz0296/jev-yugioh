@@ -33,6 +33,7 @@ pub struct DecisionLog<'a> {
     pub confidence: Option<f32>,
     pub forced: bool,
     pub prompt: Option<&'a str>,
+    pub note: Option<&'a Value>,
 }
 
 fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> io::Result<()> {
@@ -103,6 +104,9 @@ impl<W: Write> DuelRecord<W> {
         });
         if entry.forced {
             line["forced"] = json!(true);
+        }
+        if let Some(note) = entry.note {
+            line["note"] = note.clone();
         }
         write_json_line(lw, &line)?;
         self.decisions += 1;

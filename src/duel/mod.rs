@@ -78,32 +78,33 @@ pub fn play_duel_with_engine<E: DuelEngine, W: Write>(
                 }
                 let me = pending.decision().player;
                 let pilot = &mut pilots[usize::from(me)];
-                let (picks, confidence, forced) = if let Some(picks) = pending.decision().forced() {
-                    (picks, None, true)
-                } else {
-                    let board = match pending.board() {
-                        Ok(b) => b,
-                        Err(EngineError::Timeout) => {
-                            break DuelOutcome::Aborted {
-                                reason: "engine timeout".into(),
-                            };
-                        }
-                        Err(EngineError::Other(e)) => {
-                            break DuelOutcome::Aborted {
-                                reason: format!("board error: {e:#}"),
-                            };
+                let (picks, confidence, note, forced) =
+                    if let Some(picks) = pending.decision().forced() {
+                        (picks, None, None, true)
+                    } else {
+                        let board = match pending.board() {
+                            Ok(b) => b,
+                            Err(EngineError::Timeout) => {
+                                break DuelOutcome::Aborted {
+                                    reason: "engine timeout".into(),
+                                };
+                            }
+                            Err(EngineError::Other(e)) => {
+                                break DuelOutcome::Aborted {
+                                    reason: format!("board error: {e:#}"),
+                                };
+                            }
+                        };
+                        let view = pending.view(&board);
+                        match pilot.decide(&view) {
+                            Ok(c) => (c.picks, c.confidence, c.note, false),
+                            Err(e) => {
+                                break DuelOutcome::Aborted {
+                                    reason: format!("pilot {}: {e:#}", pilot.name()),
+                                };
+                            }
                         }
                     };
-                    let view = pending.view(&board);
-                    match pilot.decide(&view) {
-                        Ok(c) => (c.picks, c.confidence, false),
-                        Err(e) => {
-                            break DuelOutcome::Aborted {
-                                reason: format!("pilot {}: {e:#}", pilot.name()),
-                            };
-                        }
-                    }
-                };
                 record.log_decision(&DecisionLog {
                     turn: pending.turn(),
                     player: me,
@@ -113,6 +114,7 @@ pub fn play_duel_with_engine<E: DuelEngine, W: Write>(
                     confidence,
                     forced,
                     prompt: pending.prompt(),
+                    note: note.as_ref(),
                 })?;
                 if let Err(e) = pending.answer(&picks) {
                     break DuelOutcome::Aborted {

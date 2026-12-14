@@ -8,11 +8,13 @@ use jev_yugioh::duel::{play_duel, play_duel_with_engine, DuelOutcome, DuelRecord
 use jev_yugioh::engine::{
     DuelSetup, EngineError, RawMessage, ScriptedEngine, ScriptedStep, ThreadedEngine,
 };
-use jev_yugioh::pilot::{Choice, DecisionView, GreedyPilot, Pilot};
+use jev_yugioh::jev::{Budget, BudgetedJev, FakeJev, JevResponse, USD_PER_INPUT_TOKEN};
+use jev_yugioh::pilot::{Choice, DecisionView, GreedyPilot, JevPilot, Pilot, PilotProfile};
 use ocg_sys as sys;
 use rusqlite::Connection;
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn root() -> PathBuf {
@@ -68,6 +70,7 @@ impl Pilot for BadPickPilot {
         Ok(Choice {
             picks: vec![999],
             confidence: None,
+            note: None,
         })
     }
 }
@@ -326,6 +329,69 @@ fn pilot_error_aborts_with_duel_end() {
     let decision_lines = lines.iter().filter(|l| l.get("pilot").is_some()).count();
     let ends = lines.iter().filter(|l| l.get("duel_end").is_some()).count();
     assert_eq!(decision_lines, 2);
+    assert_eq!(ends, 1);
+    assert!(lines.last().unwrap().get("duel_end").is_some());
+}
+
+#[test]
+fn jev_spend_cap_aborts_mid_duel_with_duel_end() {
+    let (_dir, db) = empty_db();
+    let mut answers = Map::new();
+    answers.insert(
+        "pick".into(),
+        json!({
+            "type": "choice",
+            "choice": "End turn",
+            "probabilities": {"End turn": 1.0},
+        }),
+    );
+    let resp = JevResponse {
+        answers,
+        input_tokens: 1_000_000,
+    };
+    let cap = 1_000_000.0 * USD_PER_INPUT_TOKEN;
+    let budget = Arc::new(Mutex::new(Budget::new(cap)));
+    let fake = FakeJev::new(vec![Ok(resp.clone()), Ok(resp)]);
+    let budgeted = BudgetedJev::new(fake, Arc::clone(&budget));
+
+    let mut a = GreedyPilot::new(&db);
+    let mut b = JevPilot::new(budgeted, &db, PilotProfile::sharp(), 1);
+    let start = DuelStart {
+        seed: 1,
+        deck_sizes: [(40, 0), (40, 0)],
+        pilots: ["greedy".into(), "jev".into()],
+    };
+    let record = DuelRecord::start(Vec::new(), None, &start).unwrap();
+    // select_idlecmd_25036.bin asks player 1 (the JevPilot) twice.
+    let engine = ScriptedEngine::from_batches(vec![
+        vec![fixture("select_idlecmd_25036.bin")],
+        vec![fixture("select_idlecmd_25036.bin")],
+    ]);
+
+    let (result, buf) =
+        play_duel_with_engine(Ok(engine), &db, vec![], [&mut a, &mut b], record).unwrap();
+    match &result.outcome {
+        DuelOutcome::Aborted { reason } => {
+            assert!(reason.contains("spend cap"), "unexpected reason: {reason}");
+        }
+        other => panic!("expected Aborted, got {other:?}"),
+    }
+    assert_eq!(
+        b.api().inner().requests().len(),
+        1,
+        "second Jev call must never be sent"
+    );
+    assert!(budget.lock().unwrap().spent_usd() <= cap);
+    assert_eq!(result.decisions, 1);
+
+    let lines = parse_lines(&buf);
+    let decision_lines: Vec<&Value> = lines.iter().filter(|l| l.get("pilot").is_some()).collect();
+    assert_eq!(decision_lines.len(), 1);
+    assert_eq!(decision_lines[0]["note"]["profile"], "sharp");
+    assert_eq!(decision_lines[0]["note"]["calls"], 1);
+    assert_eq!(decision_lines[0]["note"]["tokens"], 1_000_000);
+
+    let ends = lines.iter().filter(|l| l.get("duel_end").is_some()).count();
     assert_eq!(ends, 1);
     assert!(lines.last().unwrap().get("duel_end").is_some());
 }
