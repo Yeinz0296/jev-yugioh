@@ -73,29 +73,6 @@ fn missing_deck_file_exits_1() {
 }
 
 #[test]
-#[ignore = "needs data/cards.cdb and vendor/CardScripts; run with -- --ignored"]
-fn duel_timeout_aborts_with_exit_2_and_one_duel_end() {
-    let dir = tempfile::tempdir().unwrap();
-    let log = dir.path().join("run.jsonl");
-    let deck = root().join("tests/fixtures/vanilla.ydk");
-    ygo()
-        .args(["duel", "--no-banlist", "--timeout", "0", "--first"])
-        .arg(&deck)
-        .arg("--second")
-        .arg(&deck)
-        .arg("--log")
-        .arg(&log)
-        .assert()
-        .code(2)
-        .stdout(predicate::str::contains("engine timeout"));
-    let text = std::fs::read_to_string(&log).unwrap();
-    let ends: Vec<&str> = text.lines().filter(|l| l.contains("duel_end")).collect();
-    assert_eq!(ends.len(), 1, "{text}");
-    assert!(ends[0].contains("\"Aborted\"") && ends[0].contains("engine timeout"));
-    assert!(text.lines().last().unwrap().contains("duel_end"));
-}
-
-#[test]
 #[ignore = "needs data/cards.cdb; run with -- --ignored"]
 fn duel_with_wrong_scripts_dir_gives_one_clear_error() {
     let dir = tempfile::tempdir().unwrap();

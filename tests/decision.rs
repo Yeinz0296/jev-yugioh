@@ -1060,6 +1060,7 @@ mod driver {
             scripts,
             decks,
             seed,
+            clock: None,
         })
         .unwrap();
         let mut rng = ChaCha8Rng::seed_from_u64(seed);

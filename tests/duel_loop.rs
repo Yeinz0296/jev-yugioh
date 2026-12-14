@@ -44,6 +44,7 @@ fn run(seed: u64) -> (jev_yugioh::duel::DuelResult, Vec<u8>) {
             scripts: &scripts,
             decks: [&deck, &deck],
             seed,
+            clock: None,
         },
         [&mut a, &mut b],
         &mut log,

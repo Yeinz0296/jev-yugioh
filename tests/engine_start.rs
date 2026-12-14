@@ -54,6 +54,7 @@ fn setup<'a>(db: &'a CardDb, scripts: &'a ScriptDir, deck: &'a Deck) -> DuelSetu
         scripts,
         decks: [deck, deck],
         seed: 7,
+        clock: None,
     }
 }
 

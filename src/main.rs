@@ -8,10 +8,10 @@ use jev_yugioh::data::sync;
 use jev_yugioh::duel::{play_duel, DuelOutcome, DuelResult};
 use jev_yugioh::engine::DuelSetup;
 use jev_yugioh::pilot::GreedyPilot;
-use jev_yugioh::watchdog::{Claim, ClaimingLog, Watchdog};
+use jev_yugioh::watchdog::{EngineClock, SharedLog, Watchdog};
 use serde_json::{json, Value};
-use std::fs::{self, File, OpenOptions};
-use std::io::{LineWriter, Write};
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::sync::Arc;
@@ -77,7 +77,7 @@ struct DuelArgs {
     /// JSONL log path (default runs/<unix-time>-seed<N>.jsonl)
     #[arg(long)]
     log: Option<PathBuf>,
-    /// Abort the Duel and exit 2 if the engine has not finished after this many seconds
+    /// Abort the Duel and exit 2 if a single engine call runs longer than this many seconds
     #[arg(long, default_value_t = 60)]
     timeout: u64,
     /// Skip banlist, size and copy-count legality (playability is still required)
@@ -186,16 +186,7 @@ fn duel(args: DuelArgs) -> Result<i32> {
     if let Some(dir) = log_path.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(dir)?;
     }
-    File::create(&log_path)?;
-    let claim = Arc::new(Claim::default());
-    let mut log = ClaimingLog::new(
-        LineWriter::new(
-            // Append mode, like the watchdog's handle, so neither writer
-            // overwrites the other's bytes.
-            OpenOptions::new().append(true).open(&log_path)?,
-        ),
-        claim.clone(),
-    );
+    let mut log = SharedLog::create(&log_path)?;
     let run_line = json!({"run": {
         "first": args.first, "second": args.second, "seed": args.seed,
         "pilots": ["greedy", "greedy"],
@@ -204,22 +195,23 @@ fn duel(args: DuelArgs) -> Result<i32> {
     log.write_all(b"\n")?;
 
     // The engine can hang inside OCG_DuelProcess and cannot be interrupted, so
-    // a timer thread records the abort, reports, and ends the process. The
-    // claim guarantees exactly one `duel_end` line: whoever claims first owns
-    // the ending, and the loser does nothing (the Duel loop's write fails).
-    let wd_log = log_path.clone();
-    let wd_claim = claim.clone();
-    let watchdog = Watchdog::arm(Duration::from_secs(args.timeout), move || {
-        if !wd_claim.claim_for_watchdog() {
-            return;
-        }
-        let result = timeout_result(&wd_log);
-        if let Ok(mut f) = OpenOptions::new().append(true).open(&wd_log) {
-            let _ = writeln!(f, "{}", json!({"duel_end": result}));
-        }
-        print_result(&result, &wd_log);
-        exit(2);
-    });
+    // a watchdog thread polls the engine-call clock and ends the process if one
+    // call runs too long. SharedLog guarantees exactly one `duel_end` line.
+    let clock = Arc::new(EngineClock::default());
+    let wd_path = log_path.clone();
+    let wd_log = log.clone();
+    let watchdog = Watchdog::arm(
+        clock.clone(),
+        Duration::from_secs(args.timeout),
+        move || {
+            let result = timeout_result(&wd_path);
+            let line = json!({"duel_end": result}).to_string();
+            if wd_log.end_with(&line) {
+                print_result(&result, &wd_path);
+                exit(2);
+            }
+        },
+    );
 
     let mut a = GreedyPilot::new(&db);
     let mut b = GreedyPilot::new(&db);
@@ -229,12 +221,13 @@ fn duel(args: DuelArgs) -> Result<i32> {
             scripts: &scripts,
             decks: [&decks[0], &decks[1]],
             seed: args.seed,
+            clock: Some(clock),
         },
         [&mut a, &mut b],
         &mut log,
     );
-    if claim.watchdog_won() {
-        // The watchdog is writing the result and will exit the process.
+    if played.is_err() && log.is_ended() {
+        // The watchdog wrote `duel_end` and will exit the process.
         loop {
             std::thread::park();
         }

@@ -6,6 +6,7 @@ use super::decision::decision_message_name;
 use super::{split_messages, DuelSetup, RawMessage};
 use crate::data::cards::{CardDb, CardId};
 use crate::data::deck::ScriptDir;
+use crate::watchdog::EngineClock;
 use anyhow::{bail, Context, Result};
 use ocg_sys as sys;
 use rand_chacha::rand_core::{RngCore, SeedableRng};
@@ -16,7 +17,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 const STARTING_LP: u32 = 8000;
 const STARTING_DRAW: u32 = 5;
@@ -99,7 +100,23 @@ impl Drop for CtxHandle<'_> {
 pub struct EngineDuel<'a> {
     duel: NonNull<c_void>,
     ctx: CtxHandle<'a>,
+    clock: Option<Arc<EngineClock>>,
     ended: bool,
+}
+
+struct ClockGuard(Arc<EngineClock>);
+
+impl ClockGuard {
+    fn enter(clock: Arc<EngineClock>) -> Self {
+        clock.enter();
+        ClockGuard(clock)
+    }
+}
+
+impl Drop for ClockGuard {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
 }
 
 impl<'a> EngineDuel<'a> {
@@ -156,6 +173,7 @@ impl<'a> EngineDuel<'a> {
         let mut this = EngineDuel {
             duel,
             ctx,
+            clock: setup.clock,
             ended: false,
         };
 
@@ -209,20 +227,24 @@ impl<'a> EngineDuel<'a> {
             bail!("the duel has ended");
         }
         let mut out = Vec::new();
-        loop {
-            // SAFETY: `self.duel` is live; `&mut self` rules out concurrent calls.
-            let status = unsafe { sys::OCG_DuelProcess(self.duel.as_ptr()) } as sys::OCG_DuelStatus;
-            let msgs = split_messages(&self.message_buffer())?;
-            capture(&msgs);
-            out.extend(msgs);
-            match status {
-                sys::OCG_DuelStatus_OCG_DUEL_STATUS_CONTINUE => continue,
-                sys::OCG_DuelStatus_OCG_DUEL_STATUS_AWAITING => break,
-                sys::OCG_DuelStatus_OCG_DUEL_STATUS_END => {
-                    self.ended = true;
-                    break;
+        {
+            let _guard = self.clock.clone().map(ClockGuard::enter);
+            loop {
+                // SAFETY: `self.duel` is live; `&mut self` rules out concurrent calls.
+                let status =
+                    unsafe { sys::OCG_DuelProcess(self.duel.as_ptr()) } as sys::OCG_DuelStatus;
+                let msgs = split_messages(&self.message_buffer())?;
+                capture(&msgs);
+                out.extend(msgs);
+                match status {
+                    sys::OCG_DuelStatus_OCG_DUEL_STATUS_CONTINUE => continue,
+                    sys::OCG_DuelStatus_OCG_DUEL_STATUS_AWAITING => break,
+                    sys::OCG_DuelStatus_OCG_DUEL_STATUS_END => {
+                        self.ended = true;
+                        break;
+                    }
+                    other => bail!("unknown ocgcore duel status {other}"),
                 }
-                other => bail!("unknown ocgcore duel status {other}"),
             }
         }
         Ok(out)

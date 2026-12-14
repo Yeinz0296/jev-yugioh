@@ -1,79 +1,80 @@
-use jev_yugioh::watchdog::Watchdog;
-use std::sync::mpsc;
+use jev_yugioh::watchdog::{EngineClock, SharedLog, Watchdog};
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
 use std::time::Duration;
 
 #[test]
-fn fires_when_not_disarmed_in_time() {
+fn engine_clock_is_idle_until_entered() {
+    let clock = EngineClock::default();
+    assert!(clock.busy_for().is_none());
+    clock.enter();
+    assert!(clock.busy_for().is_some());
+    clock.leave();
+    assert!(clock.busy_for().is_none());
+}
+
+#[test]
+fn watchdog_ignores_time_outside_the_engine() {
+    let clock = Arc::new(EngineClock::default());
+    let fired = Arc::new(AtomicBool::new(false));
+    let wd_fired = fired.clone();
+    let _wd = Watchdog::arm(clock, Duration::from_millis(100), move || {
+        wd_fired.store(true, Ordering::SeqCst);
+    });
+    thread::sleep(Duration::from_millis(300));
+    assert!(!fired.load(Ordering::SeqCst));
+}
+
+#[test]
+fn watchdog_fires_when_one_engine_call_is_too_long() {
+    let clock = Arc::new(EngineClock::default());
+    clock.enter();
     let (tx, rx) = mpsc::channel();
-    let _wd = Watchdog::arm(Duration::from_millis(50), move || tx.send(()).unwrap());
-    assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    let _wd = Watchdog::arm(clock, Duration::from_millis(100), move || {
+        let _ = tx.send(());
+    });
+    assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok());
 }
 
 #[test]
 fn does_not_fire_when_disarmed() {
+    let clock = Arc::new(EngineClock::default());
+    clock.enter();
     let (tx, rx) = mpsc::channel();
-    let wd = Watchdog::arm(Duration::from_millis(200), move || {
+    let wd = Watchdog::arm(clock, Duration::from_millis(200), move || {
         let _ = tx.send(());
     });
     wd.disarm();
-    assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
-}
-
-use jev_yugioh::watchdog::{Claim, ClaimingLog};
-use std::io::Write;
-use std::sync::Arc;
-
-#[test]
-fn only_one_side_claims_the_ending() {
-    let c = Claim::default();
-    assert!(c.claim_for_duel());
-    assert!(!c.claim_for_watchdog());
-    assert!(!c.watchdog_won());
-    let c = Claim::default();
-    assert!(c.claim_for_watchdog());
-    assert!(!c.claim_for_duel());
-    assert!(c.watchdog_won());
+    assert!(rx.recv_timeout(Duration::from_millis(400)).is_err());
 }
 
 #[test]
-fn duel_end_line_is_written_when_the_duel_claims_first() {
-    let claim = Arc::new(Claim::default());
-    let mut out = Vec::new();
-    {
-        let mut log = ClaimingLog::new(&mut out, claim.clone());
-        log.write_all(b"{\"a\":1}\n").unwrap();
-        log.write_all(b"{\"duel_").unwrap();
-        log.write_all(b"end\":{}}\n").unwrap();
-    }
-    assert_eq!(
-        String::from_utf8(out).unwrap(),
-        "{\"a\":1}\n{\"duel_end\":{}}\n"
-    );
-    assert!(!claim.claim_for_watchdog());
+fn shared_log_refuses_lines_after_end_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("run.jsonl");
+    let mut log = SharedLog::create(&path).unwrap();
+    log.write_all(b"{\"a\":1}\n").unwrap();
+    assert!(log.end_with("{\"duel_end\":{}}"));
+    assert!(log.write_all(b"{\"b\":2}\n").is_err());
+    assert!(!log.end_with("{\"duel_end\":{}}"));
+    drop(log);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines, vec!["{\"a\":1}", "{\"duel_end\":{}}"]);
 }
 
 #[test]
-fn duel_end_line_is_refused_when_the_watchdog_claimed_first() {
-    let claim = Arc::new(Claim::default());
-    assert!(claim.claim_for_watchdog());
-    let mut out = Vec::new();
-    {
-        let mut log = ClaimingLog::new(&mut out, claim);
-        assert!(log.write_all(b"{\"duel_end\":{}}\n").is_err());
-    }
-    assert_eq!(String::from_utf8(out).unwrap(), "");
-}
-
-#[test]
-fn every_line_is_refused_after_the_watchdog_claimed() {
-    // The watchdog appends duel_end; nothing may land after it or over it.
-    let claim = Arc::new(Claim::default());
-    let mut out = Vec::new();
-    {
-        let mut log = ClaimingLog::new(&mut out, claim.clone());
-        log.write_all(b"{\"a\":1}\n").unwrap();
-        assert!(claim.claim_for_watchdog());
-        assert!(log.write_all(b"{\"decision\":{}}\n").is_err());
-    }
-    assert_eq!(String::from_utf8(out).unwrap(), "{\"a\":1}\n");
+fn shared_log_duel_end_line_blocks_watchdog() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("run.jsonl");
+    let mut log = SharedLog::create(&path).unwrap();
+    log.write_all(b"{\"duel_").unwrap();
+    log.write_all(b"end\":{}}\n").unwrap();
+    assert!(!log.end_with("{\"duel_end\":{\"reason\":\"timeout\"}}"));
+    drop(log);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines, vec!["{\"duel_end\":{}}"]);
 }
