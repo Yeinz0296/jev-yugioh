@@ -84,4 +84,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=wrapper.h");
     println!("cargo:rerun-if-changed=build.rs");
+    // Rebuild the engine when the submodule moves.
+    println!("cargo:rerun-if-changed=../vendor/ygopro-core");
+    println!("cargo:rerun-if-env-changed=LIBCLANG_PATH");
 }

@@ -1,8 +1,8 @@
+use jev_yugioh::data::banlist::Banlist;
+use jev_yugioh::data::cards::{CardDb, CardId};
+use jev_yugioh::data::deck::{Deck, DeckProblem, ScriptDir};
 use rusqlite::Connection;
 use std::path::PathBuf;
-use yugioh_algo::data::banlist::Banlist;
-use yugioh_algo::data::cards::{CardDb, CardId};
-use yugioh_algo::data::deck::{Deck, DeckProblem, ScriptDir};
 
 // 100 Normal monster, 101 effect monster, 102 alias of 101, 103 effect monster (forbidden),
 // 104 alt art of 101 (alias+3), 105 far alias of 101, 200 fusion monster, 400 normal pendulum monster.
@@ -272,7 +272,7 @@ fn side_deck_is_not_checked_for_playability() {
     };
     assert!(deck.check_playable(&e.db, &e.scripts).is_empty());
     let problems = deck.check(&e.db, &e.banlist, &e.scripts);
-    assert!(problems.contains(&DeckProblem::NoScript(CardId(101))));
+    assert!(!problems.contains(&DeckProblem::NoScript(CardId(101))));
     assert!(problems.contains(&DeckProblem::UnknownCard(CardId(999))));
     // Main and extra cards are still checked.
     let deck = Deck {
@@ -283,4 +283,32 @@ fn side_deck_is_not_checked_for_playability() {
     let problems = deck.check_playable(&e.db, &e.scripts);
     assert!(problems.contains(&DeckProblem::NoScript(CardId(101))));
     assert!(problems.contains(&DeckProblem::UnknownCard(CardId(999))));
+}
+
+#[test]
+fn side_deck_card_without_script_does_not_fail_check() {
+    // The side deck never enters a Duel, so a missing script there is fine.
+    let e = env(&[]);
+    let deck = Deck {
+        main: vec![],
+        extra: vec![],
+        side: ids(&[101]),
+    };
+    assert!(!deck
+        .check(&e.db, &e.banlist, &e.scripts)
+        .iter()
+        .any(|p| matches!(p, DeckProblem::NoScript(_))));
+}
+
+#[test]
+fn unknown_side_deck_card_is_still_reported() {
+    let e = env(&[]);
+    let deck = Deck {
+        main: vec![],
+        extra: vec![],
+        side: ids(&[999_999]),
+    };
+    assert!(deck
+        .check(&e.db, &e.banlist, &e.scripts)
+        .contains(&DeckProblem::UnknownCard(CardId(999_999))));
 }

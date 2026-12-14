@@ -94,3 +94,26 @@ fn duel_timeout_aborts_with_exit_2_and_one_duel_end() {
     assert!(ends[0].contains("\"Aborted\"") && ends[0].contains("engine timeout"));
     assert!(text.lines().last().unwrap().contains("duel_end"));
 }
+
+#[test]
+#[ignore = "needs data/cards.cdb; run with -- --ignored"]
+fn duel_with_wrong_scripts_dir_gives_one_clear_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let deck = root().join("tests/fixtures/vanilla.ydk");
+    let out = ygo()
+        .args(["duel", "--no-banlist", "--first"])
+        .arg(&deck)
+        .arg("--second")
+        .arg(&deck)
+        .arg("--scripts")
+        .arg(dir.path())
+        .arg("--log")
+        .arg(dir.path().join("x.jsonl"))
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("not a card scripts directory"))
+        .get_output()
+        .stderr
+        .clone();
+    assert!(!String::from_utf8(out).unwrap().contains("has no script"));
+}

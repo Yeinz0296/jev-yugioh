@@ -1,12 +1,12 @@
 //! The Duel loop. Engine-free tests cover `RetryGuard`; the Duel tests need
 //! `data/cards.cdb` and `vendor/CardScripts` (run with `-- --ignored`).
 
+use jev_yugioh::data::cards::CardDb;
+use jev_yugioh::data::deck::{Deck, ScriptDir};
+use jev_yugioh::duel::{play_duel, DuelOutcome};
+use jev_yugioh::engine::DuelSetup;
+use jev_yugioh::pilot::{GreedyPilot, RetryGuard};
 use std::path::PathBuf;
-use yugioh_algo::data::cards::CardDb;
-use yugioh_algo::data::deck::{Deck, ScriptDir};
-use yugioh_algo::duel::{play_duel, DuelOutcome};
-use yugioh_algo::engine::DuelSetup;
-use yugioh_algo::pilot::{GreedyPilot, RetryGuard};
 
 #[test]
 fn retry_guard_aborts_on_third_consecutive_retry() {
@@ -30,7 +30,7 @@ fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn run(seed: u64) -> (yugioh_algo::duel::DuelResult, Vec<u8>) {
+fn run(seed: u64) -> (jev_yugioh::duel::DuelResult, Vec<u8>) {
     let db = CardDb::open(&root().join("data/cards.cdb")).unwrap();
     let scripts = ScriptDir::new(root().join("vendor/CardScripts"));
     let text = std::fs::read_to_string(root().join("tests/fixtures/vanilla.ydk")).unwrap();
@@ -53,7 +53,7 @@ fn run(seed: u64) -> (yugioh_algo::duel::DuelResult, Vec<u8>) {
 }
 
 #[test]
-#[ignore = "needs data/cards.cdb and vendor/CardScripts; run with YGO_DATA=1 -- --ignored"]
+#[ignore = "needs data/cards.cdb and vendor/CardScripts; run with cargo test --release -- --ignored"]
 fn vanilla_mirror_finishes() {
     let (result, log) = run(1);
     eprintln!("{result:?}");
@@ -73,7 +73,7 @@ fn vanilla_mirror_finishes() {
 }
 
 #[test]
-#[ignore = "needs data/cards.cdb and vendor/CardScripts; run with YGO_DATA=1 -- --ignored"]
+#[ignore = "needs data/cards.cdb and vendor/CardScripts; run with cargo test --release -- --ignored"]
 fn same_seed_same_log() {
     let (r1, l1) = run(1);
     let (r2, l2) = run(1);

@@ -1,5 +1,5 @@
-use yugioh_algo::data::banlist::Banlist;
-use yugioh_algo::data::cards::CardId;
+use jev_yugioh::data::banlist::Banlist;
+use jev_yugioh::data::cards::CardId;
 
 #[test]
 fn parses_limits_and_defaults_to_3() {

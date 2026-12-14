@@ -58,8 +58,8 @@ impl Claim {
 }
 
 /// A log writer that claims the ending when a `duel_end` line completes.
-/// If the watchdog already holds the claim, that line is refused with an error
-/// so the Duel loop cannot write a second ending.
+/// Once the watchdog holds the claim, every line is refused with an error:
+/// the watchdog appends its own `duel_end`, and nothing may land after it.
 pub struct ClaimingLog<W: Write> {
     inner: W,
     claim: Arc<Claim>,
@@ -81,7 +81,12 @@ impl<W: Write> Write for ClaimingLog<W> {
         for &byte in buf {
             self.line.push(byte);
             if byte == b'\n' {
-                if self.line.starts_with(b"{\"duel_end\"") && !self.claim.claim_for_duel() {
+                let refused = if self.line.starts_with(b"{\"duel_end\"") {
+                    !self.claim.claim_for_duel()
+                } else {
+                    self.claim.watchdog_won()
+                };
+                if refused {
                     self.line.clear();
                     return Err(io::Error::other("the watchdog ended the Duel"));
                 }

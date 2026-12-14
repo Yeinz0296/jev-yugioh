@@ -1,4 +1,4 @@
-# yugioh-algo
+# jev-yugioh
 
 A Yu-Gi-Oh deck builder and duel simulator built on the Project Ignis `ocgcore` engine.
 Milestone 1 provides the data pipeline, a logged Duel loop, a greedy Pilot and the `ygo` CLI.

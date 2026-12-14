@@ -2,12 +2,12 @@
 //! byte layouts `vendor/ygopro-core/playerop.cpp` writes; captured fixtures
 //! under `tests/fixtures/decisions/` come from real Duels between Meta Decks.
 
+use jev_yugioh::data::cards::{CardDb, CardId};
+use jev_yugioh::engine::decision::{Action, CardRef, Decision, DecisionKind};
+use jev_yugioh::engine::RawMessage;
 use ocg_sys as sys;
 use rusqlite::Connection;
 use std::path::Path;
-use yugioh_algo::data::cards::{CardDb, CardId};
-use yugioh_algo::engine::decision::{Action, CardRef, Decision, DecisionKind};
-use yugioh_algo::engine::RawMessage;
 
 const HAND: u8 = 0x02;
 const MZONE: u8 = 0x04;
@@ -990,15 +990,15 @@ fn captured_announce_number() {
 
 mod driver {
     use super::*;
+    use jev_yugioh::data::deck::{Deck, ScriptDir};
+    use jev_yugioh::data::meta_decks::MetaDeck;
+    use jev_yugioh::engine::{DuelSetup, EngineDuel};
     use rand_chacha::rand_core::{RngCore, SeedableRng};
     use rand_chacha::ChaCha8Rng;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::sync::mpsc;
     use std::time::Duration;
-    use yugioh_algo::data::deck::{Deck, ScriptDir};
-    use yugioh_algo::data::meta_decks::MetaDeck;
-    use yugioh_algo::engine::{DuelSetup, EngineDuel};
 
     const MAX_DECISIONS: usize = 20_000;
     /// Some card scripts can send ocgcore into a loop that never returns

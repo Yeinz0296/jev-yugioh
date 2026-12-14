@@ -117,7 +117,7 @@ pub fn scrape(data_dir: &Path, refresh: bool) -> Result<ScrapeReport> {
     let raw_dir = data_dir.join("raw");
     fs::create_dir_all(&raw_dir)?;
     let client = reqwest::blocking::Client::builder()
-        .user_agent("yugioh-algo/0.1")
+        .user_agent("jev-yugioh/0.1")
         .timeout(Duration::from_secs(30))
         .build()?;
 

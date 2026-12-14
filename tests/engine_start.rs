@@ -1,8 +1,8 @@
+use jev_yugioh::data::cards::{CardDb, CardId};
+use jev_yugioh::data::deck::{Deck, ScriptDir};
+use jev_yugioh::engine::{split_messages, DuelSetup, EngineDuel};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
-use yugioh_algo::data::cards::{CardDb, CardId};
-use yugioh_algo::data::deck::{Deck, ScriptDir};
-use yugioh_algo::engine::{split_messages, DuelSetup, EngineDuel};
 
 fn record(kind: u8, rest: &[u8]) -> Vec<u8> {
     let mut out = ((rest.len() + 1) as u32).to_le_bytes().to_vec();
@@ -98,7 +98,7 @@ fn root() -> PathBuf {
 }
 
 #[test]
-#[ignore = "needs data/cards.cdb and vendor/CardScripts; run with YGO_DATA=1 -- --ignored"]
+#[ignore = "needs data/cards.cdb and vendor/CardScripts; run with cargo test --release -- --ignored"]
 fn vanilla_duel_reaches_first_decision() {
     let db = CardDb::open(&root().join("data/cards.cdb")).unwrap();
     let scripts = ScriptDir::new(root().join("vendor/CardScripts"));

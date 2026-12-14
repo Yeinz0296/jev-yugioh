@@ -1,5 +1,14 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
+use jev_yugioh::data::banlist::Banlist;
+use jev_yugioh::data::cards::CardDb;
+use jev_yugioh::data::deck::{Deck, DeckProblem, ScriptDir};
+use jev_yugioh::data::meta_decks::{self, MetaDeck};
+use jev_yugioh::data::sync;
+use jev_yugioh::duel::{play_duel, DuelOutcome, DuelResult};
+use jev_yugioh::engine::DuelSetup;
+use jev_yugioh::pilot::GreedyPilot;
+use jev_yugioh::watchdog::{Claim, ClaimingLog, Watchdog};
 use serde_json::{json, Value};
 use std::fs::{self, File, OpenOptions};
 use std::io::{LineWriter, Write};
@@ -7,15 +16,6 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use yugioh_algo::data::banlist::Banlist;
-use yugioh_algo::data::cards::CardDb;
-use yugioh_algo::data::deck::{Deck, DeckProblem, ScriptDir};
-use yugioh_algo::data::meta_decks::{self, MetaDeck};
-use yugioh_algo::data::sync;
-use yugioh_algo::duel::{play_duel, DuelOutcome, DuelResult};
-use yugioh_algo::engine::DuelSetup;
-use yugioh_algo::pilot::GreedyPilot;
-use yugioh_algo::watchdog::{Claim, ClaimingLog, Watchdog};
 
 #[derive(Parser)]
 #[command(name = "ygo", about = "Yu-Gi-Oh deck builder and duel simulator")]
@@ -144,6 +144,12 @@ fn load_deck(path: &Path) -> Result<Deck> {
 fn duel(args: DuelArgs) -> Result<i32> {
     let decks = [load_deck(&args.first)?, load_deck(&args.second)?];
     let db = CardDb::open(&args.data.join("cards.cdb")).context("opening the card database")?;
+    if !args.scripts.join("constant.lua").is_file() {
+        bail!(
+            "{} is not a card scripts directory (no constant.lua); pass --scripts",
+            args.scripts.display()
+        );
+    }
     let scripts = ScriptDir::new(&args.scripts);
     let banlist = if args.no_banlist {
         None
@@ -180,8 +186,16 @@ fn duel(args: DuelArgs) -> Result<i32> {
     if let Some(dir) = log_path.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(dir)?;
     }
+    File::create(&log_path)?;
     let claim = Arc::new(Claim::default());
-    let mut log = ClaimingLog::new(LineWriter::new(File::create(&log_path)?), claim.clone());
+    let mut log = ClaimingLog::new(
+        LineWriter::new(
+            // Append mode, like the watchdog's handle, so neither writer
+            // overwrites the other's bytes.
+            OpenOptions::new().append(true).open(&log_path)?,
+        ),
+        claim.clone(),
+    );
     let run_line = json!({"run": {
         "first": args.first, "second": args.second, "seed": args.seed,
         "pilots": ["greedy", "greedy"],

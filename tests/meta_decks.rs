@@ -1,5 +1,5 @@
 use chrono::NaiveDate;
-use yugioh_algo::data::meta_decks::{parse_page, scrape, MetaDeck};
+use jev_yugioh::data::meta_decks::{parse_page, scrape, MetaDeck};
 
 const FIXTURE: &str = include_str!("fixtures/getDecks_page.json");
 

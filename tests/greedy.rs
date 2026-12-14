@@ -1,13 +1,13 @@
 //! GreedyPilot rules on hand-built Decisions (byte layouts as in
 //! `vendor/ygopro-core/playerop.cpp`).
 
+use jev_yugioh::data::cards::{CardDb, CardId};
+use jev_yugioh::engine::decision::{Action, Decision};
+use jev_yugioh::engine::RawMessage;
+use jev_yugioh::pilot::{DecisionView, GreedyPilot, Pilot};
 use ocg_sys as sys;
 use rusqlite::Connection;
 use std::path::Path;
-use yugioh_algo::data::cards::{CardDb, CardId};
-use yugioh_algo::engine::decision::{Action, Decision};
-use yugioh_algo::engine::RawMessage;
-use yugioh_algo::pilot::{DecisionView, GreedyPilot, Pilot};
 
 const HAND: u8 = 0x02;
 const MZONE: u8 = 0x04;

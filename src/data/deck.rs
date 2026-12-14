@@ -127,7 +127,7 @@ impl Deck {
     }
 
     pub fn to_ydk(&self) -> String {
-        let mut out = String::from("#created by yugioh-algo\n#main\n");
+        let mut out = String::from("#created by jev-yugioh\n#main\n");
         for id in &self.main {
             out.push_str(&format!("{}\n", id.0));
         }
@@ -161,8 +161,14 @@ impl Deck {
         if self.extra.len() > EXTRA_MAX {
             problems.push(DeckProblem::ExtraSize(self.extra.len()));
         }
-        let every_card = self.main.iter().chain(&self.extra).chain(&self.side);
-        problems.extend(playability_problems(every_card, db, scripts));
+        problems.extend(self.check_playable(db, scripts));
+        // The side deck never enters a Duel: its cards must exist, but need no script.
+        for &id in &self.side {
+            let problem = DeckProblem::UnknownCard(id);
+            if db.get(id).is_none() && !problems.contains(&problem) {
+                problems.push(problem);
+            }
+        }
 
         // (id, section): 0 main, 1 extra, 2 side
         let all = self

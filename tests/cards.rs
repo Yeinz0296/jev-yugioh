@@ -1,6 +1,6 @@
+use jev_yugioh::data::cards::{CardDb, CardId};
 use rusqlite::Connection;
 use std::path::PathBuf;
-use yugioh_algo::data::cards::{CardDb, CardId};
 
 fn make_db(dir: &tempfile::TempDir) -> PathBuf {
     let path = dir.path().join("mini.cdb");

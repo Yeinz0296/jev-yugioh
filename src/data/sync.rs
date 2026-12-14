@@ -11,7 +11,7 @@ pub const BANLIST_URL: &str =
 pub fn sync(data_dir: &Path) -> Result<()> {
     fs::create_dir_all(data_dir)?;
     let client = reqwest::blocking::Client::builder()
-        .user_agent("yugioh-algo")
+        .user_agent("jev-yugioh")
         .build()?;
     download(&client, CARDS_URL, &data_dir.join("cards.cdb"))?;
     let lflist_dir = data_dir.join("lflist");
