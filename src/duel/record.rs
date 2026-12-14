@@ -31,6 +31,7 @@ pub struct DecisionLog<'a> {
     pub decision: &'a Decision,
     pub picks: &'a [usize],
     pub confidence: Option<f32>,
+    pub forced: bool,
 }
 
 fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> io::Result<()> {
@@ -89,18 +90,19 @@ impl<W: Write> DuelRecord<W> {
     /// Writes one decision line, increments the decision count, and updates turns.
     pub fn log_decision(&mut self, entry: &DecisionLog<'_>) -> io::Result<()> {
         let lw = self.writer.as_mut().expect("active writer");
-        write_json_line(
-            lw,
-            &json!({
-                "turn": entry.turn,
-                "player": entry.player,
-                "pilot": entry.pilot,
-                "kind": format!("{:?}", entry.decision.kind),
-                "options": entry.decision.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(),
-                "picks": entry.picks,
-                "confidence": entry.confidence,
-            }),
-        )?;
+        let mut line = json!({
+            "turn": entry.turn,
+            "player": entry.player,
+            "pilot": entry.pilot,
+            "kind": format!("{:?}", entry.decision.kind),
+            "options": entry.decision.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(),
+            "picks": entry.picks,
+            "confidence": entry.confidence,
+        });
+        if entry.forced {
+            line["forced"] = json!(true);
+        }
+        write_json_line(lw, &line)?;
         self.decisions += 1;
         self.turns = self.turns.max(entry.turn);
         Ok(())

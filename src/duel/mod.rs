@@ -76,25 +76,31 @@ pub fn play_duel_with_engine<E: DuelEngine, W: Write>(
                         reason: "decision cap".into(),
                     };
                 }
-                let view = pending.view();
-                let pilot = &mut pilots[usize::from(view.me)];
-                let choice = match pilot.decide(&view) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        break DuelOutcome::Aborted {
-                            reason: format!("pilot {}: {e:#}", pilot.name()),
-                        };
+                let me = pending.decision().player;
+                let pilot = &mut pilots[usize::from(me)];
+                let (picks, confidence, forced) = if let Some(picks) = pending.decision().forced() {
+                    (picks, None, true)
+                } else {
+                    let view = pending.view();
+                    match pilot.decide(&view) {
+                        Ok(c) => (c.picks, c.confidence, false),
+                        Err(e) => {
+                            break DuelOutcome::Aborted {
+                                reason: format!("pilot {}: {e:#}", pilot.name()),
+                            };
+                        }
                     }
                 };
                 record.log_decision(&DecisionLog {
                     turn: pending.turn(),
-                    player: view.me,
+                    player: me,
                     pilot: pilot.name(),
                     decision: pending.decision(),
-                    picks: &choice.picks,
-                    confidence: choice.confidence,
+                    picks: &picks,
+                    confidence,
+                    forced,
                 })?;
-                if let Err(e) = pending.answer(&choice.picks) {
+                if let Err(e) = pending.answer(&picks) {
                     break DuelOutcome::Aborted {
                         reason: format!("invalid choice by {}: {e}", pilot.name()),
                     };

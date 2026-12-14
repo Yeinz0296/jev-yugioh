@@ -609,6 +609,78 @@ fn rock_paper_scissors() {
     assert_eq!(d.encode(&[1]).unwrap(), i32le(2));
 }
 
+#[test]
+fn forced_single_option() {
+    // Pass-only SelectChain (0 chainable effects).
+    let msg = B::default()
+        .u8(0)
+        .u8(0)
+        .u8(0)
+        .u32(0)
+        .u32(0)
+        .u32(0)
+        .msg(sys::MSG_SELECT_CHAIN);
+    let d = parse(&msg);
+    assert_eq!(d.kind, DecisionKind::SelectChain);
+    assert_eq!(d.options.len(), 1);
+    assert_eq!(d.forced(), Some(vec![0]));
+
+    // Non-sort with min == max == options.len() and legal all-indices encoding.
+    let all_card_msg = B::default()
+        .u8(0)
+        .u8(0) // not cancelable
+        .u32(2) // min
+        .u32(2) // max
+        .u32(2) // count
+        .card_info(100, 0, HAND, 0, 0)
+        .card_info(101, 0, HAND, 1, 0)
+        .msg(sys::MSG_SELECT_CARD);
+    let d_all = parse(&all_card_msg);
+    assert_eq!(d_all.forced(), Some(vec![0, 1]));
+}
+
+#[test]
+fn not_forced_with_two_options() {
+    let d = fixture("select_yesno_34045");
+    assert_eq!(d.options.len(), 2);
+    assert_eq!(d.forced(), None);
+}
+
+#[test]
+fn sort_is_never_forced() {
+    let mut b = B::default().u8(0).u32(2);
+    for (i, code) in [100u32, 101].into_iter().enumerate() {
+        b = b.u32(code).u8(0).u32(HAND as u32).u32(i as u32);
+    }
+    let d = parse(&b.msg(sys::MSG_SORT_CARD));
+    assert_eq!(d.kind, DecisionKind::SortCard);
+    assert_eq!((d.min, d.max, d.options.len()), (2, 2, 2));
+    assert_eq!(d.forced(), None);
+}
+
+#[test]
+fn illegal_all_indices_is_not_forced() {
+    // SelectSum Exact: target 8, min = max = 2, two cards of value 3 (3+3 != 8).
+    let msg = B::default()
+        .u8(0)
+        .u8(0) // Exact
+        .u32(8) // acc
+        .u32(2) // min
+        .u32(2) // max
+        .u32(0) // must count
+        .u32(2) // selectable count
+        .card_info(100, 0, MZONE, 0, 1)
+        .u32(3)
+        .card_info(101, 0, MZONE, 1, 1)
+        .u32(3)
+        .msg(sys::MSG_SELECT_SUM);
+    let d = parse(&msg);
+    assert_eq!(d.kind, DecisionKind::SelectSum);
+    assert_eq!((d.min, d.max, d.options.len()), (2, 2, 2));
+    assert!(d.encode(&[0, 1]).is_err());
+    assert_eq!(d.forced(), None);
+}
+
 // ---------------------------------------------------------------------------
 // Captured fixtures: decision messages recorded (with YGO_CAPTURE) from Duels
 // between Meta Decks; each file is the message id byte followed by its body.

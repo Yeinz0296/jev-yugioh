@@ -54,6 +54,7 @@ fn writes_run_start_decisions_and_single_end() {
             decision: &decision,
             picks: &[0],
             confidence: Some(0.75),
+            forced: false,
         })
         .unwrap();
     assert_eq!(record.decisions(), 1);
@@ -101,6 +102,7 @@ fn writes_run_start_decisions_and_single_end() {
     assert_eq!(lines[2]["kind"], "YesNo");
     assert_eq!(lines[2]["picks"], serde_json::json!([0]));
     assert_eq!(lines[2]["confidence"], 0.75);
+    assert!(lines[2].get("forced").is_none());
     assert!(lines[2]["options"].is_array());
 
     assert_eq!(lines[3]["duel_end"]["turns"], 3);

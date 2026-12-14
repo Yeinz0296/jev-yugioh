@@ -224,6 +224,26 @@ impl Decision {
         }))
     }
 
+    /// Returns the only legal answer when there is no real choice: either a
+    /// single mandatory option (`options.len() == 1 && min == 1`), or a
+    /// non-sort selection where every option must be chosen
+    /// (`min == options.len() && max == options.len()`). Verifies the candidate
+    /// with [`Decision::encode`] so sum/tribute constraints that reject the
+    /// all-indices answer return `None`.
+    pub fn forced(&self) -> Option<Vec<usize>> {
+        let candidate = if self.options.len() == 1 && self.min == 1 {
+            vec![0]
+        } else if !matches!(self.kind, DecisionKind::SortChain | DecisionKind::SortCard)
+            && self.min == self.options.len()
+            && self.max == self.options.len()
+        {
+            (0..self.options.len()).collect()
+        } else {
+            return None;
+        };
+        self.encode(&candidate).ok().map(|_| candidate)
+    }
+
     /// Builds the engine response for the chosen option indices. Fails when
     /// the choice is one the engine would reject (wrong count, duplicates,
     /// out-of-range indices, or sums that do not add up).

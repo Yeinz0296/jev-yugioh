@@ -191,6 +191,145 @@ fn threaded_engine_timeout_aborts_with_one_duel_end() {
     assert!(lines.last().unwrap().get("duel_end").is_some());
 }
 
+fn pass_only_chain(player: u8) -> RawMessage {
+    let mut body = vec![player, 0, 0];
+    body.extend_from_slice(&0u32.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    RawMessage {
+        kind: sys::MSG_SELECT_CHAIN as u8,
+        body,
+    }
+}
+
+struct CountingPilot<'a> {
+    inner: GreedyPilot<'a>,
+    calls: usize,
+}
+
+impl Pilot for CountingPilot<'_> {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn decide(&mut self, view: &DecisionView) -> anyhow::Result<Choice> {
+        self.calls += 1;
+        self.inner.decide(view)
+    }
+}
+
+struct FailOnThirdPilot<'a> {
+    inner: GreedyPilot<'a>,
+    calls: usize,
+}
+
+impl Pilot for FailOnThirdPilot<'_> {
+    fn name(&self) -> &str {
+        "flaky"
+    }
+
+    fn decide(&mut self, view: &DecisionView) -> anyhow::Result<Choice> {
+        self.calls += 1;
+        if self.calls == 3 {
+            anyhow::bail!("jev unreachable");
+        }
+        self.inner.decide(view)
+    }
+}
+
+#[test]
+fn forced_decisions_skip_the_pilot() {
+    let (_dir, db) = empty_db();
+    let mut a = CountingPilot {
+        inner: GreedyPilot::new(&db),
+        calls: 0,
+    };
+    let mut b = CountingPilot {
+        inner: GreedyPilot::new(&db),
+        calls: 0,
+    };
+    let record = DuelRecord::start(Vec::new(), None, &sample_start()).unwrap();
+    let engine = ScriptedEngine::from_batches(vec![
+        vec![pass_only_chain(0)],
+        vec![fixture("select_idlecmd_25036.bin")],
+        vec![pass_only_chain(1)],
+        vec![fixture("select_yesno_34045.bin")],
+        vec![RawMessage {
+            kind: sys::MSG_WIN as u8,
+            body: vec![0, 1],
+        }],
+    ]);
+
+    let (result, buf) =
+        play_duel_with_engine(Ok(engine), &db, vec![], [&mut a, &mut b], record).unwrap();
+    assert_eq!(
+        result.outcome,
+        DuelOutcome::Win {
+            winner: 0,
+            reason: 1
+        }
+    );
+
+    let lines = parse_lines(&buf);
+    let decision_lines: Vec<&Value> = lines.iter().filter(|l| l.get("pilot").is_some()).collect();
+    let forced_count = decision_lines
+        .iter()
+        .filter(|l| l.get("forced") == Some(&Value::Bool(true)))
+        .count();
+    let unforced_count = decision_lines
+        .iter()
+        .filter(|l| l.get("forced").is_none())
+        .count();
+
+    assert_eq!(forced_count, 2);
+    assert_eq!(unforced_count, 2);
+    assert_eq!(a.calls + b.calls, unforced_count);
+    assert_eq!(result.decisions as usize, decision_lines.len());
+}
+
+#[test]
+fn pilot_error_aborts_with_duel_end() {
+    let (_dir, db) = empty_db();
+    let mut a = FailOnThirdPilot {
+        inner: GreedyPilot::new(&db),
+        calls: 0,
+    };
+    let mut b = FailOnThirdPilot {
+        inner: GreedyPilot::new(&db),
+        calls: 0,
+    };
+    let start = DuelStart {
+        seed: 1,
+        deck_sizes: [(40, 0), (40, 0)],
+        pilots: ["flaky".into(), "flaky".into()],
+    };
+    let record = DuelRecord::start(Vec::new(), None, &start).unwrap();
+    // select_idlecmd_25036.bin asks player 1 every time, so player 1's Pilot hits call 3.
+    let engine = ScriptedEngine::from_batches(vec![
+        vec![fixture("select_idlecmd_25036.bin")],
+        vec![fixture("select_idlecmd_25036.bin")],
+        vec![fixture("select_idlecmd_25036.bin")],
+    ]);
+
+    let (result, buf) =
+        play_duel_with_engine(Ok(engine), &db, vec![], [&mut a, &mut b], record).unwrap();
+    match &result.outcome {
+        DuelOutcome::Aborted { reason } => {
+            assert!(reason.starts_with("pilot "), "{reason}");
+            assert!(reason.contains("jev unreachable"), "{reason}");
+        }
+        other => panic!("expected Aborted, got {other:?}"),
+    }
+    assert_eq!(result.decisions, 2);
+
+    let lines = parse_lines(&buf);
+    let decision_lines = lines.iter().filter(|l| l.get("pilot").is_some()).count();
+    let ends = lines.iter().filter(|l| l.get("duel_end").is_some()).count();
+    assert_eq!(decision_lines, 2);
+    assert_eq!(ends, 1);
+    assert!(lines.last().unwrap().get("duel_end").is_some());
+}
+
 fn run(seed: u64) -> (jev_yugioh::duel::DuelResult, Vec<u8>) {
     let db = CardDb::open(&root().join("data/cards.cdb")).unwrap();
     let scripts = ScriptDir::new(root().join("vendor/CardScripts"));
