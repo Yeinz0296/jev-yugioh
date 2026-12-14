@@ -55,7 +55,6 @@ impl ThreadedEngine {
                 scripts: &scripts,
                 decks: [&decks[0], &decks[1]],
                 seed,
-                clock: None,
             };
             run_worker(EngineDuel::new(setup), init_tx, cmd_rx);
         });

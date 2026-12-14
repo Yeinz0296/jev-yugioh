@@ -8,10 +8,8 @@ pub mod threaded;
 
 use crate::data::cards::CardDb;
 use crate::data::deck::{Deck, ScriptDir};
-use crate::watchdog::EngineClock;
 use anyhow::{bail, Result};
 use std::fmt;
-use std::sync::Arc;
 
 pub use ffi_duel::EngineDuel;
 pub use scripted::{ScriptedEngine, ScriptedStep};
@@ -62,7 +60,6 @@ pub struct DuelSetup<'a> {
     /// Index 0 goes first.
     pub decks: [&'a Deck; 2],
     pub seed: u64,
-    pub clock: Option<Arc<EngineClock>>,
 }
 
 /// One engine message: `kind` is the `MSG_*` id, `body` the bytes after it.

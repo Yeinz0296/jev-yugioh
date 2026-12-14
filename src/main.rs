@@ -1,17 +1,16 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use jev_yugioh::data::banlist::Banlist;
-use jev_yugioh::data::cards::CardDb;
+use jev_yugioh::data::cards::{CardDb, CardId};
 use jev_yugioh::data::deck::{Deck, DeckProblem, ScriptDir};
 use jev_yugioh::data::meta_decks::{self, MetaDeck};
 use jev_yugioh::data::sync;
-use jev_yugioh::duel::{play_duel, DuelOutcome, DuelResult};
-use jev_yugioh::engine::DuelSetup;
-use jev_yugioh::pilot::GreedyPilot;
-use jev_yugioh::watchdog::{EngineClock, SharedLog, Watchdog};
-use serde_json::{json, Value};
-use std::fs;
-use std::io::Write;
+use jev_yugioh::duel::{
+    play_duel_with_engine, DuelOutcome, DuelRecord, DuelResult, DuelStart, RunMeta,
+};
+use jev_yugioh::engine::ThreadedEngine;
+use jev_yugioh::pilot::{GreedyPilot, Pilot};
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::sync::Arc;
@@ -143,14 +142,14 @@ fn load_deck(path: &Path) -> Result<Deck> {
 
 fn duel(args: DuelArgs) -> Result<i32> {
     let decks = [load_deck(&args.first)?, load_deck(&args.second)?];
-    let db = CardDb::open_dir(&args.data).context("opening the card database")?;
+    let db = Arc::new(CardDb::open_dir(&args.data).context("opening the card database")?);
     if !args.scripts.join("constant.lua").is_file() {
         bail!(
             "{} is not a card scripts directory (no constant.lua); pass --scripts",
             args.scripts.display()
         );
     }
-    let scripts = ScriptDir::new(&args.scripts);
+    let scripts = Arc::new(ScriptDir::new(&args.scripts));
     let banlist = if args.no_banlist {
         None
     } else {
@@ -186,84 +185,43 @@ fn duel(args: DuelArgs) -> Result<i32> {
     if let Some(dir) = log_path.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(dir)?;
     }
-    let mut log = SharedLog::create(&log_path)?;
-    let run_line = json!({"run": {
-        "first": args.first, "second": args.second, "seed": args.seed,
-        "pilots": ["greedy", "greedy"],
-    }});
-    serde_json::to_writer(&mut log, &run_line)?;
-    log.write_all(b"\n")?;
-
-    // The engine can hang inside OCG_DuelProcess and cannot be interrupted, so
-    // a watchdog thread polls the engine-call clock and ends the process if one
-    // call runs too long. SharedLog guarantees exactly one `duel_end` line.
-    let clock = Arc::new(EngineClock::default());
-    let wd_path = log_path.clone();
-    let wd_log = log.clone();
-    let watchdog = Watchdog::arm(
-        clock.clone(),
-        Duration::from_secs(args.timeout),
-        move || {
-            let result = timeout_result(&wd_path);
-            let line = json!({"duel_end": result}).to_string();
-            if wd_log.end_with(&line) {
-                print_result(&result, &wd_path);
-                exit(2);
-            }
-        },
-    );
 
     let mut a = GreedyPilot::new(&db);
     let mut b = GreedyPilot::new(&db);
-    let played = play_duel(
-        DuelSetup {
-            db: &db,
-            scripts: &scripts,
-            decks: [&decks[0], &decks[1]],
-            seed: args.seed,
-            clock: Some(clock),
-        },
-        [&mut a, &mut b],
-        &mut log,
+    let pilot_names = [a.name().to_string(), b.name().to_string()];
+    let run_meta = RunMeta {
+        first: args.first,
+        second: args.second,
+        seed: args.seed,
+        pilots: pilot_names.clone(),
+    };
+    let duel_start = DuelStart {
+        seed: args.seed,
+        deck_sizes: [
+            (decks[0].main.len(), decks[0].extra.len()),
+            (decks[1].main.len(), decks[1].extra.len()),
+        ],
+        pilots: pilot_names,
+    };
+    let known: Vec<CardId> = decks
+        .iter()
+        .flat_map(|d| d.main.iter().chain(&d.extra).copied())
+        .collect();
+
+    let record = DuelRecord::start(File::create(&log_path)?, Some(&run_meta), &duel_start)?;
+    let engine = ThreadedEngine::spawn_duel(
+        Duration::from_secs(args.timeout),
+        Arc::clone(&db),
+        Arc::clone(&scripts),
+        decks,
+        args.seed,
     );
-    if played.is_err() && log.is_ended() {
-        // The watchdog wrote `duel_end` and will exit the process.
-        loop {
-            std::thread::park();
-        }
-    }
-    let result = played?;
-    watchdog.disarm();
-    log.flush()?;
+    let (result, _) = play_duel_with_engine(engine, &db, known, [&mut a, &mut b], record)?;
     print_result(&result, &log_path);
     Ok(match result.outcome {
         DuelOutcome::Aborted { .. } => 2,
         _ => 0,
     })
-}
-
-/// The result for a Duel the watchdog cut off, with the turn and decision
-/// counts recovered from the log written so far.
-fn timeout_result(log_path: &Path) -> DuelResult {
-    let (mut turns, mut decisions) = (0u32, 0u32);
-    if let Ok(text) = fs::read_to_string(log_path) {
-        for v in text
-            .lines()
-            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        {
-            if v.get("pilot").is_some() {
-                decisions += 1;
-                turns = turns.max(v["turn"].as_u64().unwrap_or(0) as u32);
-            }
-        }
-    }
-    DuelResult {
-        outcome: DuelOutcome::Aborted {
-            reason: "engine timeout".into(),
-        },
-        turns,
-        decisions,
-    }
 }
 
 fn print_result(result: &DuelResult, log_path: &Path) {
