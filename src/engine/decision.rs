@@ -5,6 +5,10 @@
 //! Message layouts and response checks follow `vendor/ygopro-core/playerop.cpp`,
 //! which writes every one of these messages and parses every response.
 
+use super::labels::{
+    attribute_name, card_label, card_name, desc_label, effect_label, place_zone_label, race_name,
+    sum_value_label, POSITIONS,
+};
 use super::reader::Reader;
 use super::RawMessage;
 use crate::data::cards::{Card, CardDb, CardId};
@@ -471,55 +475,15 @@ impl Parser<'_> {
     /// "Alpha (opponent's Monster Zone 2)". Call right after reading the
     /// card, while `overlay_index` still belongs to it.
     fn card_label(&self, c: &CardRef) -> String {
-        format!("{} ({})", self.name(c.id), self.place(c))
+        card_label(self.db, self.player, c, self.overlay_index)
     }
 
-    /// Where a card is, 1-based: "hand 3", "GY 7", "Monster Zone 2",
-    /// "material 1 of Monster Zone 3", prefixed "opponent's " when the
-    /// opponent controls it.
-    fn place(&self, c: &CardRef) -> String {
-        let whose = if c.controller == self.player {
-            ""
-        } else {
-            "opponent's "
-        };
-        let seq = c.sequence + 1;
-        let zone = |loc: u32| match loc {
-            sys::LOCATION_MZONE => format!("Monster Zone {seq}"),
-            sys::LOCATION_SZONE if c.sequence == 5 => "Field Zone".to_string(),
-            sys::LOCATION_SZONE => format!("Spell & Trap Zone {seq}"),
-            sys::LOCATION_DECK => format!("Deck {seq}"),
-            sys::LOCATION_HAND => format!("hand {seq}"),
-            sys::LOCATION_GRAVE => format!("GY {seq}"),
-            sys::LOCATION_REMOVED => format!("banished {seq}"),
-            sys::LOCATION_EXTRA => format!("Extra Deck {seq}"),
-            other => format!("location {other:#x} {seq}"),
-        };
-        let what = if c.location & sys::LOCATION_OVERLAY != 0 {
-            // Material sits under the monster in the zone its host occupies.
-            let host = zone(c.location & !sys::LOCATION_OVERLAY);
-            format!("material {} of {host}", self.overlay_index + 1)
-        } else {
-            zone(c.location)
-        };
-        format!("{whose}{what}")
-    }
-
-    /// "Beta effect 2" for a card string description, "" for none.
     fn desc(&self, desc: u64) -> String {
         desc_label(self.db, desc)
     }
 
     fn effect_label(&self, verb: &str, c: &CardRef, desc: u64) -> String {
-        let (code, index) = (desc >> 20, desc & 0xfffff);
-        let what = if desc == 0 {
-            self.name(c.id)
-        } else if code == u64::from(c.id.0) {
-            format!("{} effect {}", self.name(c.id), index + 1)
-        } else {
-            format!("{} ({})", self.name(c.id), self.desc(desc))
-        };
-        format!("{verb} {what} ({})", self.place(c))
+        effect_label(self.db, verb, self.player, c, self.overlay_index, desc)
     }
 
     fn parse(&mut self, kind: u8, known: &[CardId]) -> Result<Parsed> {
@@ -558,12 +522,7 @@ impl Parser<'_> {
             sys::MSG_SELECT_POSITION => {
                 let id = CardId(self.r.u32()?);
                 let positions = self.r.u8()?;
-                for (pos, text) in [
-                    (sys::POS_FACEUP_ATTACK, "face-up Attack"),
-                    (sys::POS_FACEDOWN_ATTACK, "face-down Attack"),
-                    (sys::POS_FACEUP_DEFENSE, "face-up Defense"),
-                    (sys::POS_FACEDOWN_DEFENSE, "face-down Defense"),
-                ] {
+                for (pos, text) in POSITIONS {
                     if u32::from(positions) & pos != 0 {
                         let label = format!("{} in {text} Position", self.name(id));
                         self.d
@@ -755,15 +714,7 @@ impl Parser<'_> {
             if flag & (1 << bit) != 0 || bit % 16 == 7 {
                 continue;
             }
-            let whose = if bit >= 16 { "Opponent's" } else { "Your" };
-            let seq = bit % 8;
-            let label = if bit % 16 < 8 {
-                format!("{whose} Monster Zone {}", seq + 1)
-            } else if seq == 5 {
-                format!("{whose} Field Zone")
-            } else {
-                format!("{whose} Spell & Trap Zone {}", seq + 1)
-            };
+            let label = place_zone_label(bit);
             self.d.push(
                 Action::Place { zone: 1 << bit },
                 None,
@@ -941,91 +892,6 @@ fn disambiguate(options: &mut [DecisionOption]) {
 /// within that command's list in the high 16.
 fn idle_value(t: usize, s: usize) -> i64 {
     ((s as i64) << 16) | t as i64
-}
-
-fn card_name(db: &CardDb, id: CardId) -> String {
-    match db.get(id) {
-        Some(c) if !c.name.is_empty() => c.name.clone(),
-        _ => format!("#{}", id.0),
-    }
-}
-
-/// Effect descriptions are `code << 20 | string index` for card strings and
-/// small numbers for the engine's system strings.
-fn desc_label(db: &CardDb, desc: u64) -> String {
-    let (code, index) = (desc >> 20, desc & 0xfffff);
-    if desc == 0 {
-        "no description".to_string()
-    } else if code != 0 && code <= u64::from(u32::MAX) {
-        format!(
-            "{} effect {}",
-            card_name(db, CardId(code as u32)),
-            index + 1
-        )
-    } else {
-        format!("system string {desc}")
-    }
-}
-
-fn sum_value_label(p: u32) -> String {
-    let (o1, o2) = (p & 0xffff, p >> 16);
-    if o2 != 0 && o2 != o1 {
-        format!("{o1} or {o2}")
-    } else {
-        o1.to_string()
-    }
-}
-
-const RACES: [&str; 32] = [
-    "Warrior",
-    "Spellcaster",
-    "Fairy",
-    "Fiend",
-    "Zombie",
-    "Machine",
-    "Aqua",
-    "Pyro",
-    "Rock",
-    "Winged Beast",
-    "Plant",
-    "Insect",
-    "Thunder",
-    "Dragon",
-    "Beast",
-    "Beast-Warrior",
-    "Dinosaur",
-    "Fish",
-    "Sea Serpent",
-    "Reptile",
-    "Psychic",
-    "Divine-Beast",
-    "Creator God",
-    "Wyrm",
-    "Cyberse",
-    "Illusion",
-    "Cyborg",
-    "Magical Knight",
-    "High Dragon",
-    "Omega Psychic",
-    "Celestial Warrior",
-    "Galaxy",
-];
-
-fn race_name(bit: u64) -> String {
-    let i = bit.trailing_zeros() as usize;
-    match RACES.get(i) {
-        Some(name) => name.to_string(),
-        None if bit == 0x4000_0000_0000_0000 => "Yokai".to_string(),
-        None => format!("race {bit:#x}"),
-    }
-}
-
-fn attribute_name(bit: u32) -> String {
-    const NAMES: [&str; 7] = ["EARTH", "WATER", "FIRE", "WIND", "LIGHT", "DARK", "DIVINE"];
-    match NAMES.get(bit.trailing_zeros() as usize) {
-        Some(name) => name.to_string(),
-        None => format!("attribute {bit:#x}"),
-    }
 }
 
 const OPCODE_ADD: u64 = 0x4000000000000000;

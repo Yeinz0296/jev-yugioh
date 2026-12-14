@@ -112,6 +112,7 @@ pub fn play_duel_with_engine<E: DuelEngine, W: Write>(
                     picks: &picks,
                     confidence,
                     forced,
+                    prompt: pending.prompt(),
                 })?;
                 if let Err(e) = pending.answer(&picks) {
                     break DuelOutcome::Aborted {

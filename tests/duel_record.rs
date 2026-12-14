@@ -55,9 +55,22 @@ fn writes_run_start_decisions_and_single_end() {
             picks: &[0],
             confidence: Some(0.75),
             forced: false,
+            prompt: Some("Select the card(s) to Tribute"),
         })
         .unwrap();
-    assert_eq!(record.decisions(), 1);
+    record
+        .log_decision(&DecisionLog {
+            turn: 2,
+            player: decision.player,
+            pilot: "greedy",
+            decision: &decision,
+            picks: &[1],
+            confidence: None,
+            forced: false,
+            prompt: None,
+        })
+        .unwrap();
+    assert_eq!(record.decisions(), 2);
 
     let (result, buf) = record
         .finish(
@@ -69,14 +82,14 @@ fn writes_run_start_decisions_and_single_end() {
         )
         .unwrap();
     assert_eq!(result.turns, 3);
-    assert_eq!(result.decisions, 1);
+    assert_eq!(result.decisions, 2);
 
     let text = String::from_utf8(buf).unwrap();
     let lines: Vec<Value> = text
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(lines.len(), 4);
+    assert_eq!(lines.len(), 5);
 
     assert_eq!(lines[0]["run"]["first"], "a.ydk");
     assert_eq!(lines[0]["run"]["second"], "b.ydk");
@@ -102,13 +115,16 @@ fn writes_run_start_decisions_and_single_end() {
     assert_eq!(lines[2]["kind"], "YesNo");
     assert_eq!(lines[2]["picks"], serde_json::json!([0]));
     assert_eq!(lines[2]["confidence"], 0.75);
+    assert_eq!(lines[2]["prompt"], "Select the card(s) to Tribute");
     assert!(lines[2].get("forced").is_none());
     assert!(lines[2]["options"].is_array());
 
-    assert_eq!(lines[3]["duel_end"]["turns"], 3);
-    assert_eq!(lines[3]["duel_end"]["decisions"], 1);
-    assert_eq!(lines[3]["duel_end"]["outcome"]["Win"]["winner"], 0);
-    assert_eq!(lines[3]["duel_end"]["outcome"]["Win"]["reason"], 1);
+    assert_eq!(lines[3]["prompt"], Value::Null);
+
+    assert_eq!(lines[4]["duel_end"]["turns"], 3);
+    assert_eq!(lines[4]["duel_end"]["decisions"], 2);
+    assert_eq!(lines[4]["duel_end"]["outcome"]["Win"]["winner"], 0);
+    assert_eq!(lines[4]["duel_end"]["outcome"]["Win"]["reason"], 1);
 }
 
 #[test]

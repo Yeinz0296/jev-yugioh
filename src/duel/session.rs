@@ -4,6 +4,7 @@
 use super::DuelOutcome;
 use crate::data::cards::{CardDb, CardId};
 use crate::engine::decision::Decision;
+use crate::engine::labels;
 use crate::engine::reader::Reader;
 use crate::engine::{Board, DuelEngine, EngineError, RawMessage};
 use crate::pilot::DecisionView;
@@ -15,6 +16,8 @@ const START_LIFE_POINTS: i32 = 8000;
 const DEFAULT_MAX_RETRIES: u32 = 3;
 /// `PLAYER_NONE` in `MSG_WIN`: nobody won.
 const NO_WINNER: u8 = 2;
+/// `HINT_SELECTMSG` from `vendor/ygopro-core/ocgapi_constants.h`.
+const HINT_SELECTMSG: u8 = 3;
 
 /// Failure returned by [`DuelSession::next`].
 #[derive(Debug)]
@@ -109,6 +112,7 @@ pub struct DuelSession<'a, E: DuelEngine> {
     known: Vec<CardId>,
     track: Track,
     last_decision: Option<Decision>,
+    prompts: [Option<String>; 2],
     retries: u32,
     max_retries: u32,
     awaiting_response: bool,
@@ -122,6 +126,7 @@ impl<'a, E: DuelEngine> DuelSession<'a, E> {
             known,
             track: Track::new(),
             last_decision: None,
+            prompts: [None, None],
             retries: 0,
             max_retries: DEFAULT_MAX_RETRIES,
             awaiting_response: false,
@@ -167,6 +172,28 @@ impl<'a, E: DuelEngine> DuelSession<'a, E> {
                     return Ok(Step::Ended(outcome));
                 }
                 sys::MSG_RETRY => retry = true,
+                sys::MSG_HINT => {
+                    // MSG_HINT body: [u8 type][u8 player][u64 data] (operations.cpp).
+                    let mut r = Reader::new(&m.body);
+                    if let (Ok(kind), Ok(player), Ok(data)) = (r.u8(), r.u8(), r.u64()) {
+                        if kind == HINT_SELECTMSG && player < 2 {
+                            self.prompts[usize::from(player)] = if data == 0 {
+                                None
+                            } else if let Ok(code) = u32::try_from(data) {
+                                if self.db.get(CardId(code)).is_some() {
+                                    Some(format!(
+                                        "Select a zone for {}",
+                                        labels::card_name(self.db, CardId(code))
+                                    ))
+                                } else {
+                                    Some(labels::desc_label(self.db, data))
+                                }
+                            } else {
+                                Some(labels::desc_label(self.db, data))
+                            };
+                        }
+                    }
+                }
                 _ => {
                     if let Some(d) =
                         Decision::parse(m, self.db, &self.known).map_err(SessionError::Parse)?
@@ -191,10 +218,12 @@ impl<'a, E: DuelEngine> DuelSession<'a, E> {
             }
             self.awaiting_response = true;
             let decision = self.last_decision.as_ref().expect("checked above");
+            let player = usize::from(decision.player);
             return Ok(Step::Pending(Pending {
                 engine: &mut self.engine,
                 decision,
                 awaiting_response: &mut self.awaiting_response,
+                prompt: &mut self.prompts[player],
                 turn: self.track.turn,
                 phase: self.track.phase,
                 life_points: self.track.life_points,
@@ -213,6 +242,7 @@ impl<'a, E: DuelEngine> DuelSession<'a, E> {
                 reason: reason.into(),
             }));
         };
+        let player = usize::from(decision.player);
         self.last_decision = Some(decision);
         self.awaiting_response = true;
         let decision = self.last_decision.as_ref().expect("stored above");
@@ -220,6 +250,7 @@ impl<'a, E: DuelEngine> DuelSession<'a, E> {
             engine: &mut self.engine,
             decision,
             awaiting_response: &mut self.awaiting_response,
+            prompt: &mut self.prompts[player],
             turn: self.track.turn,
             phase: self.track.phase,
             life_points: self.track.life_points,
@@ -233,6 +264,7 @@ pub struct Pending<'a, E: DuelEngine> {
     engine: &'a mut E,
     decision: &'a Decision,
     awaiting_response: &'a mut bool,
+    prompt: &'a mut Option<String>,
     turn: u32,
     phase: u32,
     life_points: [i32; 2],
@@ -260,6 +292,10 @@ impl<E: DuelEngine> Pending<'_, E> {
         self.is_retry
     }
 
+    pub fn prompt(&self) -> Option<&str> {
+        self.prompt.as_deref()
+    }
+
     pub fn board(&mut self) -> Result<Board, EngineError> {
         self.engine.board()
     }
@@ -272,15 +308,17 @@ impl<E: DuelEngine> Pending<'_, E> {
             life_points: self.life_points,
             me: self.decision.player,
             board,
-            prompt: None,
+            prompt: self.prompt.as_deref(),
         }
     }
 
-    /// Encodes `picks`, sends the response to the engine, and marks the Decision answered.
+    /// Encodes `picks`, sends the response to the engine, clears the player's
+    /// selection prompt, and marks the Decision answered.
     pub fn answer(self, picks: &[usize]) -> Result<()> {
         let bytes = self.decision.encode(picks)?;
         self.engine.respond(&bytes);
         *self.awaiting_response = false;
+        *self.prompt = None;
         Ok(())
     }
 }

@@ -9,6 +9,8 @@ pub const CARDS_URL: &str = "https://github.com/ProjectIgnis/BabelCDB/raw/master
 pub const BABEL_CONTENTS_URL: &str = "https://api.github.com/repos/ProjectIgnis/BabelCDB/contents";
 pub const BANLIST_URL: &str =
     "https://raw.githubusercontent.com/ProjectIgnis/LFLists/master/0TCG.lflist.conf";
+pub const STRINGS_URL: &str =
+    "https://raw.githubusercontent.com/ProjectIgnis/Distribution/master/config/strings.conf";
 
 #[derive(Deserialize)]
 struct GitHubContent {
@@ -24,8 +26,9 @@ fn is_extra_cdb(name: &str) -> bool {
         && !name.contains("..")
 }
 
-/// Downloads `cards.cdb`, extra release/pre-release databases into `cdb/`, and
-/// `lflist/0TCG.lflist.conf` into `data_dir`, each written atomically.
+/// Downloads `cards.cdb`, extra release/pre-release databases into `cdb/`,
+/// `strings.conf`, and `lflist/0TCG.lflist.conf` into `data_dir`, each written
+/// atomically.
 pub fn sync(data_dir: &Path) -> Result<()> {
     fs::create_dir_all(data_dir)?;
     let client = reqwest::blocking::Client::builder()
@@ -33,6 +36,7 @@ pub fn sync(data_dir: &Path) -> Result<()> {
         .build()?;
     download(&client, CARDS_URL, &data_dir.join("cards.cdb"))?;
     sync_extra_cdbs(&client, &data_dir.join("cdb"))?;
+    download(&client, STRINGS_URL, &data_dir.join("strings.conf"))?;
     let lflist_dir = data_dir.join("lflist");
     fs::create_dir_all(&lflist_dir)?;
     download(&client, BANLIST_URL, &lflist_dir.join("0TCG.lflist.conf"))?;

@@ -303,3 +303,76 @@ fn pending_board_reads_through_engine_and_threaded_adapter() {
     assert_eq!(got, expected);
     assert_eq!(pending.view(&got).board, &expected);
 }
+
+#[test]
+fn msg_hint_sets_and_clears_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let cdb = dir.path().join("cards.cdb");
+    let c = Connection::open(&cdb).unwrap();
+    c.execute_batch(
+        "CREATE TABLE datas(id integer primary key, ot integer, alias integer, setcode integer,
+            type integer, atk integer, def integer, level integer, race integer, attribute integer, category integer);
+         CREATE TABLE texts(id integer primary key, name text, desc text);
+         INSERT INTO datas VALUES (75500286, 3, 0, 0, 2, 0, 0, 0, 0, 0, 0);
+         INSERT INTO texts VALUES (75500286, 'Gold Sarcophagus', 'banish 1 card');",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("strings.conf"),
+        "!system 500 Select the card(s) to Tribute\n",
+    )
+    .unwrap();
+    let db = CardDb::open_dir(dir.path()).unwrap();
+
+    let hint = |data: u64| {
+        let mut body = vec![3u8 /* HINT_SELECTMSG */, 0u8 /* player 0 */];
+        body.extend_from_slice(&data.to_le_bytes());
+        msg(sys::MSG_HINT, body)
+    };
+    let mut yesno_p0 = vec![0u8 /* player 0 */];
+    yesno_p0.extend_from_slice(&500u64.to_le_bytes());
+
+    let engine = ScriptedEngine::from_batches(vec![
+        vec![hint(500), msg(sys::MSG_SELECT_YESNO, yesno_p0.clone())],
+        vec![msg(sys::MSG_SELECT_YESNO, yesno_p0.clone())],
+        // SelectPlace passes a raw card code in HINT_SELECTMSG.
+        vec![hint(75500286), msg(sys::MSG_SELECT_YESNO, yesno_p0.clone())],
+        // data == 0 clears a pending hint.
+        vec![hint(500), hint(0), msg(sys::MSG_SELECT_YESNO, yesno_p0)],
+    ]);
+    let mut session = DuelSession::new(engine, &db, vec![]);
+    let board = Board::default();
+
+    {
+        let Step::Pending(pending) = session.next().unwrap() else {
+            panic!("expected Pending");
+        };
+        assert_eq!(pending.prompt(), Some("Select the card(s) to Tribute"));
+        assert_eq!(
+            pending.view(&board).prompt,
+            Some("Select the card(s) to Tribute")
+        );
+        pending.answer(&[0]).unwrap();
+    }
+    {
+        let Step::Pending(pending) = session.next().unwrap() else {
+            panic!("expected second Pending");
+        };
+        assert_eq!(pending.prompt(), None);
+        assert_eq!(pending.view(&board).prompt, None);
+        pending.answer(&[0]).unwrap();
+    }
+    {
+        let Step::Pending(pending) = session.next().unwrap() else {
+            panic!("expected third Pending");
+        };
+        assert_eq!(pending.prompt(), Some("Select a zone for Gold Sarcophagus"));
+        pending.answer(&[0]).unwrap();
+    }
+    {
+        let Step::Pending(pending) = session.next().unwrap() else {
+            panic!("expected fourth Pending");
+        };
+        assert_eq!(pending.prompt(), None);
+    }
+}

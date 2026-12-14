@@ -32,6 +32,7 @@ pub struct DecisionLog<'a> {
     pub picks: &'a [usize],
     pub confidence: Option<f32>,
     pub forced: bool,
+    pub prompt: Option<&'a str>,
 }
 
 fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> io::Result<()> {
@@ -95,6 +96,7 @@ impl<W: Write> DuelRecord<W> {
             "player": entry.player,
             "pilot": entry.pilot,
             "kind": format!("{:?}", entry.decision.kind),
+            "prompt": entry.prompt,
             "options": entry.decision.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(),
             "picks": entry.picks,
             "confidence": entry.confidence,

@@ -1,3 +1,4 @@
+use super::strings::SystemStrings;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,8 @@ pub struct Card {
     pub link_marker: u32,
     pub name: String,
     pub text: String,
+    /// `texts.str1..str16` in order, keeping empty strings so indices align.
+    pub strings: Vec<String>,
 }
 
 impl Card {
@@ -43,48 +46,70 @@ impl Card {
 
 pub struct CardDb {
     cards: HashMap<CardId, Card>,
+    system_strings: SystemStrings,
 }
 
 impl CardDb {
     pub fn open(path: &Path) -> Result<CardDb> {
         let mut cards = HashMap::new();
         load_into(path, &mut cards)?;
-        Ok(CardDb { cards })
+        Ok(CardDb {
+            cards,
+            system_strings: SystemStrings::default(),
+        })
     }
 
-    /// Opens `data/cards.cdb` and then every `data/cdb/*.cdb` in sorted name
-    /// order. A card id already loaded is kept (`cards.cdb` wins). A missing
-    /// `data/cdb/` directory is ignored.
+    /// Opens `data/cards.cdb`, every `data/cdb/*.cdb` in sorted name order, and
+    /// `data/strings.conf` when present. A card id already loaded is kept
+    /// (`cards.cdb` wins). Missing `data/cdb/` or `data/strings.conf` is fine.
     pub fn open_dir(data: &Path) -> Result<CardDb> {
         let mut cards = HashMap::new();
         load_into(&data.join("cards.cdb"), &mut cards)?;
 
         let cdb_dir = data.join("cdb");
-        let entries = match std::fs::read_dir(&cdb_dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(CardDb { cards }),
+        match std::fs::read_dir(&cdb_dir) {
+            Ok(entries) => {
+                let mut extras: Vec<PathBuf> = Vec::new();
+                for entry in entries {
+                    let path = entry?.path();
+                    if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("cdb") {
+                        extras.push(path);
+                    }
+                }
+                extras.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+                for path in extras {
+                    load_into(&path, &mut cards)?;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 return Err(e).with_context(|| {
                     format!("reading extra card databases in {}", cdb_dir.display())
                 });
             }
-        };
-        let mut extras: Vec<PathBuf> = Vec::new();
-        for entry in entries {
-            let path = entry?.path();
-            if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("cdb") {
-                extras.push(path);
+        }
+
+        let strings_path = data.join("strings.conf");
+        let system_strings = match std::fs::read_to_string(&strings_path) {
+            Ok(text) => SystemStrings::parse(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => SystemStrings::default(),
+            Err(e) => {
+                return Err(e).with_context(|| format!("reading {}", strings_path.display()));
             }
-        }
-        extras.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-        for path in extras {
-            load_into(&path, &mut cards)?;
-        }
-        Ok(CardDb { cards })
+        };
+
+        Ok(CardDb {
+            cards,
+            system_strings,
+        })
     }
 
     pub fn get(&self, id: CardId) -> Option<&Card> {
         self.cards.get(&id)
+    }
+
+    pub fn system_strings(&self) -> &SystemStrings {
+        &self.system_strings
     }
 
     /// Every card, in no particular order.
@@ -104,12 +129,35 @@ impl CardDb {
 fn load_into(path: &Path, cards: &mut HashMap<CardId, Card>) -> Result<()> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("opening card database {}", path.display()))?;
-    let mut stmt = conn.prepare(
+    let has_str_cols = conn
+        .prepare("PRAGMA table_info(texts)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|col| col == "str1");
+
+    let sql = if has_str_cols {
+        "SELECT d.id, d.alias, d.setcode, d.type, d.atk, d.def, d.level, d.race, d.attribute,
+                COALESCE(t.name, ''), COALESCE(t.desc, ''),
+                COALESCE(t.str1, ''), COALESCE(t.str2, ''), COALESCE(t.str3, ''), COALESCE(t.str4, ''),
+                COALESCE(t.str5, ''), COALESCE(t.str6, ''), COALESCE(t.str7, ''), COALESCE(t.str8, ''),
+                COALESCE(t.str9, ''), COALESCE(t.str10, ''), COALESCE(t.str11, ''), COALESCE(t.str12, ''),
+                COALESCE(t.str13, ''), COALESCE(t.str14, ''), COALESCE(t.str15, ''), COALESCE(t.str16, '')
+         FROM datas d LEFT JOIN texts t ON t.id = d.id"
+    } else {
         "SELECT d.id, d.alias, d.setcode, d.type, d.atk, d.def, d.level, d.race, d.attribute,
                 COALESCE(t.name, ''), COALESCE(t.desc, '')
-         FROM datas d LEFT JOIN texts t ON t.id = d.id",
-    )?;
+         FROM datas d LEFT JOIN texts t ON t.id = d.id"
+    };
+
+    let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map([], |r| {
+        let mut strings = Vec::new();
+        if has_str_cols {
+            strings.reserve(16);
+            for i in 11..27 {
+                strings.push(r.get::<_, String>(i)?);
+            }
+        }
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, i64>(1)?,
@@ -122,10 +170,12 @@ fn load_into(path: &Path, cards: &mut HashMap<CardId, Card>) -> Result<()> {
             r.get::<_, i64>(8)?,
             r.get::<_, String>(9)?,
             r.get::<_, String>(10)?,
+            strings,
         ))
     })?;
     for row in rows {
-        let (id, alias, setcode, kind, atk, def, level, race, attribute, name, text) = row?;
+        let (id, alias, setcode, kind, atk, def, level, race, attribute, name, text, strings) =
+            row?;
         let id = CardId(id as u32);
         cards.entry(id).or_insert_with(|| {
             let kind = kind as u32;
@@ -151,6 +201,7 @@ fn load_into(path: &Path, cards: &mut HashMap<CardId, Card>) -> Result<()> {
                 link_marker: if is_link { def as u32 } else { 0 },
                 name,
                 text,
+                strings,
             }
         });
     }

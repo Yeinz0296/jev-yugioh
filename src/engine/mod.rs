@@ -3,6 +3,7 @@
 pub mod board;
 pub mod decision;
 mod ffi_duel;
+pub mod labels;
 pub(crate) mod reader;
 pub mod scripted;
 pub mod threaded;
