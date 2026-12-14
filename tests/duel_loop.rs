@@ -1,30 +1,12 @@
-//! The Duel loop. Engine-free tests cover `RetryGuard`; the Duel tests need
-//! `data/cards.cdb` and `vendor/CardScripts` (run with `-- --ignored`).
+//! The Duel loop. The Duel tests need `data/cards.cdb` and `vendor/CardScripts`
+//! (run with `-- --ignored`).
 
 use jev_yugioh::data::cards::CardDb;
 use jev_yugioh::data::deck::{Deck, ScriptDir};
 use jev_yugioh::duel::{play_duel, DuelOutcome};
 use jev_yugioh::engine::DuelSetup;
-use jev_yugioh::pilot::{GreedyPilot, RetryGuard};
+use jev_yugioh::pilot::GreedyPilot;
 use std::path::PathBuf;
-
-#[test]
-fn retry_guard_aborts_on_third_consecutive_retry() {
-    let mut g = RetryGuard::default();
-    assert!(g.on_retry().is_ok());
-    assert!(g.on_retry().is_ok());
-    assert_eq!(g.on_retry(), Err("retry loop".to_string()));
-}
-
-#[test]
-fn retry_guard_resets_after_accepted_response() {
-    let mut g = RetryGuard::default();
-    for _ in 0..10 {
-        assert!(g.on_retry().is_ok());
-        assert!(g.on_retry().is_ok());
-        g.on_accepted();
-    }
-}
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

@@ -3,7 +3,7 @@
 #![allow(unsafe_code)]
 
 use super::decision::decision_message_name;
-use super::{split_messages, DuelSetup, RawMessage};
+use super::{split_messages, DuelEngine, DuelSetup, EngineError, RawMessage};
 use crate::data::cards::{CardDb, CardId};
 use crate::data::deck::ScriptDir;
 use crate::watchdog::EngineClock;
@@ -282,6 +282,20 @@ impl<'a> EngineDuel<'a> {
     /// Log lines the engine produced so far (script errors and debug output).
     pub fn logs(&self) -> Vec<String> {
         self.ctx.get().logs.borrow().clone()
+    }
+}
+
+impl DuelEngine for EngineDuel<'_> {
+    fn process(&mut self) -> std::result::Result<Vec<RawMessage>, EngineError> {
+        EngineDuel::process(self).map_err(EngineError::Other)
+    }
+
+    fn respond(&mut self, bytes: &[u8]) {
+        EngineDuel::respond(self, bytes);
+    }
+
+    fn is_ended(&self) -> bool {
+        EngineDuel::is_ended(self)
     }
 }
 

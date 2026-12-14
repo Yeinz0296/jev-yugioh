@@ -2,15 +2,58 @@
 
 pub mod decision;
 mod ffi_duel;
-mod reader;
+pub(crate) mod reader;
+pub mod scripted;
+pub mod threaded;
 
 use crate::data::cards::CardDb;
 use crate::data::deck::{Deck, ScriptDir};
 use crate::watchdog::EngineClock;
 use anyhow::{bail, Result};
+use std::fmt;
 use std::sync::Arc;
 
 pub use ffi_duel::EngineDuel;
+pub use scripted::{ScriptedEngine, ScriptedStep};
+pub use threaded::ThreadedEngine;
+
+/// Failure returned by a [`DuelEngine`].
+#[derive(Debug)]
+pub enum EngineError {
+    Timeout,
+    Other(anyhow::Error),
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EngineError::Timeout => write!(f, "engine timeout"),
+            EngineError::Other(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            EngineError::Timeout => None,
+            EngineError::Other(e) => Some(e.as_ref()),
+        }
+    }
+}
+
+impl From<anyhow::Error> for EngineError {
+    fn from(err: anyhow::Error) -> Self {
+        EngineError::Other(err)
+    }
+}
+
+/// Seam between the Duel session and an ocgcore (or scripted/threaded) engine.
+pub trait DuelEngine {
+    fn process(&mut self) -> Result<Vec<RawMessage>, EngineError>;
+    fn respond(&mut self, bytes: &[u8]);
+    fn is_ended(&self) -> bool;
+}
 
 /// Everything needed to start one Duel.
 pub struct DuelSetup<'a> {

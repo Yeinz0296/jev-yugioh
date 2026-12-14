@@ -992,17 +992,18 @@ mod driver {
     use super::*;
     use jev_yugioh::data::deck::{Deck, ScriptDir};
     use jev_yugioh::data::meta_decks::MetaDeck;
-    use jev_yugioh::engine::{DuelSetup, EngineDuel};
+    use jev_yugioh::duel::{DuelOutcome, DuelSession, SessionError, Step};
+    use jev_yugioh::engine::{EngineError, ThreadedEngine};
     use rand_chacha::rand_core::{RngCore, SeedableRng};
     use rand_chacha::ChaCha8Rng;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
-    use std::sync::mpsc;
+    use std::sync::Arc;
     use std::time::Duration;
 
     const MAX_DECISIONS: usize = 20_000;
     /// Some card scripts can send ocgcore into a loop that never returns
-    /// from `OCG_DuelProcess`; such a Duel is abandoned (its thread leaks).
+    /// from `OCG_DuelProcess`; such a Duel is abandoned (its worker detaches).
     const DUEL_TIMEOUT: Duration = Duration::from_secs(120);
 
     fn root() -> PathBuf {
@@ -1042,83 +1043,21 @@ mod driver {
         Win,
         EngineStopped,
         DecisionCap,
-    }
-
-    fn play(
-        db: &CardDb,
-        scripts: &ScriptDir,
-        decks: [&Deck; 2],
-        seed: u64,
-    ) -> (End, BTreeMap<DecisionKind, usize>) {
-        let trace = std::env::var_os("YGO_TRACE").is_some();
-        let known: Vec<CardId> = decks
-            .iter()
-            .flat_map(|d| d.main.iter().chain(&d.extra).copied())
-            .collect();
-        let mut duel = EngineDuel::new(DuelSetup {
-            db,
-            scripts,
-            decks,
-            seed,
-            clock: None,
-        })
-        .unwrap();
-        let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        let mut kinds = BTreeMap::new();
-        let mut last: Option<(Decision, Vec<u8>)> = None;
-        for step in 0..MAX_DECISIONS {
-            let msgs = duel.process().unwrap();
-            if msgs.iter().any(|m| u32::from(m.kind) == sys::MSG_RETRY) {
-                panic!("MSG_RETRY (seed {seed}) after {last:#?}");
-            }
-            // The engine keeps running after MSG_WIN; the host must stop.
-            if msgs.iter().any(|m| u32::from(m.kind) == sys::MSG_WIN) {
-                eprintln!("seed {seed}: MSG_WIN after {step} decisions");
-                return (End::Win, kinds);
-            }
-            if duel.is_ended() {
-                return (End::EngineStopped, kinds);
-            }
-            let decision = msgs
-                .iter()
-                .rev()
-                .find_map(|m| Decision::parse(m, db, &known).unwrap())
-                .unwrap_or_else(|| panic!("awaiting without a decision: {msgs:?}"));
-            assert_distinct_labels(&decision);
-            *kinds.entry(decision.kind).or_default() += 1;
-            let chosen = choose(&decision, &mut rng);
-            if trace {
-                let picked: Vec<&str> = chosen
-                    .iter()
-                    .map(|&i| decision.options[i].label.as_str())
-                    .collect();
-                eprintln!(
-                    "{step} p{} {:?}: {picked:?}",
-                    decision.player, decision.kind
-                );
-            }
-            let response = decision.encode(&chosen).unwrap();
-            duel.respond(&response);
-            last = Some((decision, response));
-        }
-        (End::DecisionCap, kinds)
+        Timeout,
     }
 
     #[test]
     #[ignore = "needs data/cards.cdb, vendor/CardScripts and data/meta_decks.jsonl; run with -- --ignored"]
     fn meta_deck_duels_accept_every_response() {
-        let db: &'static CardDb = Box::leak(Box::new(
-            CardDb::open(&root().join("data/cards.cdb")).unwrap(),
-        ));
-        let scripts: &'static ScriptDir =
-            Box::leak(Box::new(ScriptDir::new(root().join("vendor/CardScripts"))));
+        let trace = std::env::var_os("YGO_TRACE").is_some();
+        let db = Arc::new(CardDb::open(&root().join("data/cards.cdb")).unwrap());
+        let scripts = Arc::new(ScriptDir::new(root().join("vendor/CardScripts")));
         let text = std::fs::read_to_string(root().join("data/meta_decks.jsonl")).unwrap();
-        let decks: &'static [Deck] = text
+        let decks: Vec<Deck> = text
             .lines()
             .map(|l| serde_json::from_str::<MetaDeck>(l).unwrap().deck)
-            .filter(|d| d.check_playable(db, scripts).is_empty())
-            .collect::<Vec<_>>()
-            .leak();
+            .filter(|d| d.check_playable(&db, &scripts).is_empty())
+            .collect();
         assert!(decks.len() > 10, "only {} playable Meta Decks", decks.len());
         let first = env_usize("YGO_FIRST_DUEL", 0);
         let duels = env_usize("YGO_DUELS", 10);
@@ -1127,25 +1066,82 @@ mod driver {
         let mut kinds: BTreeMap<DecisionKind, usize> = BTreeMap::new();
         let mut hung = Vec::new();
         for i in first..first + duels {
+            let seed = i as u64;
             // Spread the pairs over the whole list.
             let a = &decks[(i * 97) % decks.len()];
             let b = &decks[(i * 97 + decks.len() / 2 + 1) % decks.len()];
-            let (tx, rx) = mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(play(db, scripts, [a, b], i as u64));
-            });
-            match rx.recv_timeout(DUEL_TIMEOUT) {
-                Ok((end, k)) => {
-                    *ends.entry(format!("{end:?}")).or_default() += 1;
-                    for (kind, n) in k {
-                        *kinds.entry(kind).or_default() += n;
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    eprintln!("seed {i}: engine did not return within {DUEL_TIMEOUT:?}");
+            let known: Vec<CardId> = [a, b]
+                .into_iter()
+                .flat_map(|d| d.main.iter().chain(&d.extra).copied())
+                .collect();
+            let engine = match ThreadedEngine::spawn_duel(
+                DUEL_TIMEOUT,
+                Arc::clone(&db),
+                Arc::clone(&scripts),
+                [a.clone(), b.clone()],
+                seed,
+            ) {
+                Ok(e) => e,
+                Err(EngineError::Timeout) => {
+                    eprintln!("seed {seed}: engine did not start within {DUEL_TIMEOUT:?}");
                     hung.push(i);
+                    continue;
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => panic!("duel {i} panicked"),
+                Err(e) => panic!("seed {seed}: engine startup failed: {e}"),
+            };
+
+            let mut session = DuelSession::new(engine, &db, known);
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            let mut last: Option<(Decision, Vec<usize>)> = None;
+            let mut end = End::DecisionCap;
+            for step in 0..MAX_DECISIONS {
+                match session.next() {
+                    Ok(Step::Pending(pending)) => {
+                        if pending.is_retry() {
+                            panic!("MSG_RETRY (seed {seed}) after {last:#?}");
+                        }
+                        let decision = pending.decision();
+                        assert_distinct_labels(decision);
+                        *kinds.entry(decision.kind).or_default() += 1;
+                        let chosen = choose(decision, &mut rng);
+                        if trace {
+                            let picked: Vec<&str> = chosen
+                                .iter()
+                                .map(|&idx| decision.options[idx].label.as_str())
+                                .collect();
+                            eprintln!(
+                                "{step} p{} {:?}: {picked:?}",
+                                decision.player, decision.kind
+                            );
+                        }
+                        last = Some((decision.clone(), chosen.clone()));
+                        pending.answer(&chosen).unwrap();
+                    }
+                    Ok(Step::Ended(DuelOutcome::Win { .. } | DuelOutcome::Draw)) => {
+                        eprintln!("seed {seed}: MSG_WIN after {step} decisions");
+                        end = End::Win;
+                        break;
+                    }
+                    Ok(Step::Ended(DuelOutcome::Aborted { reason }))
+                        if reason == "engine ended without a winner" =>
+                    {
+                        end = End::EngineStopped;
+                        break;
+                    }
+                    Ok(Step::Ended(DuelOutcome::Aborted { reason })) => {
+                        panic!("seed {seed}: unexpected abort ({reason}) after {last:#?}");
+                    }
+                    Err(SessionError::Engine(EngineError::Timeout)) => {
+                        eprintln!("seed {seed}: engine did not return within {DUEL_TIMEOUT:?}");
+                        hung.push(i);
+                        end = End::Timeout;
+                        break;
+                    }
+                    Err(e) => panic!("seed {seed}: session error ({e}) after {last:#?}"),
+                }
+            }
+            if end != End::Timeout {
+                *ends.entry(format!("{end:?}")).or_default() += 1;
             }
         }
         eprintln!("duels {duels}: {ends:?}, engine hangs at seeds {hung:?}");

@@ -1,9 +1,13 @@
 //! Running one Duel between two Pilots and logging every decision as JSONL.
 
+pub mod session;
+
+pub use session::{DuelSession, Pending, SessionError, Step};
+
 use crate::data::cards::CardId;
 use crate::engine::decision::Decision;
 use crate::engine::{DuelSetup, EngineDuel, RawMessage};
-use crate::pilot::{DecisionView, Pilot, RetryGuard};
+use crate::pilot::{DecisionView, Pilot};
 use anyhow::{Context, Result};
 use ocg_sys as sys;
 use serde::Serialize;
@@ -12,6 +16,7 @@ use std::io::Write;
 
 const START_LIFE_POINTS: i32 = 8000;
 const DECISION_CAP: u32 = 5000;
+const MAX_CONSECUTIVE_RETRIES: u32 = 3;
 /// `PLAYER_NONE` in `MSG_WIN`: nobody won.
 const NO_WINNER: u8 = 2;
 
@@ -110,7 +115,7 @@ pub fn play_duel(
         phase: 0,
         life_points: [START_LIFE_POINTS; 2],
     };
-    let mut guard = RetryGuard::default();
+    let mut retries = 0u32;
     let mut decisions = 0u32;
     let mut asked: Option<Decision> = None;
 
@@ -140,8 +145,11 @@ pub fn play_duel(
             }
         }
         let decision = if retry {
-            if let Err(reason) = guard.on_retry() {
-                break DuelOutcome::Aborted { reason };
+            retries += 1;
+            if retries >= MAX_CONSECUTIVE_RETRIES {
+                break DuelOutcome::Aborted {
+                    reason: "retry loop".into(),
+                };
             }
             match asked.take() {
                 Some(d) => d,
@@ -152,7 +160,7 @@ pub fn play_duel(
                 }
             }
         } else {
-            guard.on_accepted();
+            retries = 0;
             match next {
                 Some(d) => d,
                 None if duel.is_ended() => {
