@@ -24,6 +24,12 @@
    - `96fa60b` `query_decision` refactor. A golden Duel log (`tests/fixtures/golden_jev_pilot_duel.jsonl`) recorded from the old code still matches byte for byte; the same test also passes on the pre-refactor `main`. One intended change: the second call of a Chunked plan also goes through the size guard.
    - `dbfbd63` shortlist-then-score: multi-picks over 20 options take 2 calls (Choice shortlist of 20, then Nouls). `min` over 20 skips Jev.
    - `b201197` Teacher Log: `ygo duel --teacher-log` writes `<log>.teacher-p<player>.jsonl` per Jev side.
+5. **Second live smoke Duel** (same Decks and seed, `--teacher-log`; report: `docs/reviews/2026-12-17-smoke2-teacher-log.md`).
+   - Exit 0. Jev won in 20 turns. 118 Jev calls, 165,869 tokens, $0.0070 (estimate $0.0105).
+   - Teacher Log: 118 exchange lines (one per non-skipped Jev decision), all fields equal the Duel log, one `duel_end`, no key or header. About 3.8 KB per decision.
+   - New worst case: 0 of 118 calls above it (real / worst 0.61 to 0.74).
+   - No multi-select happened, so the `many` and `many_shortlist` plans are still untested against live Jev.
+   - **Jev drift:** byte-identical requests got slightly different probabilities from run to run (the first 12 requests matched the first smoke Duel exactly, same token counts). At turn 5 this changed a temperature-sampled pick and the Duel diverged. The same seed does not reproduce a Jev Duel; the Duel log and Teacher Log are the record.
 
 ## Open findings
 
@@ -32,13 +38,12 @@
 - **Card stats have no data yet:** draws and plays are not recorded, and the Duel log has no reader (Candidate 3).
 - **Laya fit:** 95 of 102 smoke calls are above Laya's ~1k-token window, mostly from `state.cards` text.
 - **Teacher Log gaps:** see the plan's Progress section.
-- The live smoke test ran before Steps 1 and 2. No live Jev Duel has run on the new request shapes yet.
+- The `many` and `many_shortlist` plans have not been sent to live Jev yet (only offline tests).
 
 ## Next steps (the user approves each)
 
 1. Step 3: architecture-review Candidates 1 (thread-safe `JevApi`, reserve-and-settle spend cap) and 3 (card draw and play tracking, readable Duel log).
-2. A second live smoke Duel on the new request shapes, with `--teacher-log`, to check token counts against the new worst case.
-3. Then the M3 features: Matchups, Gauntlet, adaptive Duel counts, first/second balance, parallel Duels, Build Score, Forgiveness, card stats.
+2. Then the M3 features: Matchups, Gauntlet, adaptive Duel counts, first/second balance, parallel Duels, Build Score, Forgiveness, card stats.
 
 ## Orchestration notes
 
