@@ -1,3 +1,4 @@
+use anyhow::Result;
 use jev_yugioh::data::cards::{CardDb, CardId};
 use jev_yugioh::data::deck::{Deck, ScriptDir};
 use jev_yugioh::duel::{DuelSession, Step};
@@ -6,14 +7,14 @@ use jev_yugioh::engine::decision::{Decision, DecisionKind};
 use jev_yugioh::engine::labels;
 use jev_yugioh::engine::{DuelSetup, EngineDuel, RawMessage};
 use jev_yugioh::jev::questions::{
-    choice_probs, final_request, noul_probs, plan, state, Plan, Recall, DO_NOTHING_KEY,
-    MAX_QUESTIONS_PER_REQUEST,
+    choice_probs, noul_probs, phase_name, query_decision, state, Recall, ScoredOptions,
+    DO_NOTHING_KEY, MAX_QUESTIONS_PER_REQUEST,
 };
-use jev_yugioh::jev::{worst_case_tokens, JevRequest, JevResponse};
+use jev_yugioh::jev::{worst_case_tokens, FakeJev, JevApi, JevRequest, JevResponse};
 use jev_yugioh::pilot::{DecisionView, GreedyPilot, Pilot};
 use ocg_sys as sys;
 use rusqlite::Connection;
-use serde_json::{json, Map};
+use serde_json::{json, Map, Value};
 use std::path::PathBuf;
 
 fn make_db(cards: &[(u32, &str, &str)]) -> (tempfile::TempDir, CardDb) {
@@ -95,6 +96,85 @@ fn view_for<'a>(
         me: decision.player,
         board,
         prompt,
+    }
+}
+
+fn choice_resp(id: &str, probs: &[(&str, f64)], tokens: u64) -> JevResponse {
+    let mut prob_map = Map::new();
+    let mut best_label = "";
+    let mut best_p = -1.0;
+    for &(label, p) in probs {
+        prob_map.insert(label.to_string(), json!(p));
+        if p > best_p {
+            best_p = p;
+            best_label = label;
+        }
+    }
+    let mut answers = Map::new();
+    answers.insert(
+        id.to_string(),
+        json!({
+            "type": "choice",
+            "choice": best_label,
+            "probabilities": Value::Object(prob_map),
+        }),
+    );
+    JevResponse {
+        answers,
+        input_tokens: tokens,
+    }
+}
+
+fn noul_resp(probs: &[f64], tokens: u64) -> JevResponse {
+    let mut answers = Map::new();
+    for (i, &p) in probs.iter().enumerate() {
+        answers.insert(format!("o{i}"), json!({"type": "noul", "noul": p}));
+    }
+    JevResponse {
+        answers,
+        input_tokens: tokens,
+    }
+}
+
+/// Offline `JevApi` double that answers every incoming Choice or Noul question
+/// uniformly so multi-call plans can be exercised on arbitrary decisions.
+struct EchoJev;
+
+impl JevApi for EchoJev {
+    fn ask(&mut self, req: &JevRequest) -> Result<JevResponse> {
+        let mut answers = Map::new();
+        for (qid, qval) in &req.questions {
+            match qval.get("type").and_then(Value::as_str) {
+                Some("choice") => {
+                    let criteria = qval["criteria"].as_object().unwrap();
+                    let n = criteria.len().max(1) as f64;
+                    let mut probs = Map::new();
+                    let mut first_key = String::new();
+                    for (i, k) in criteria.keys().enumerate() {
+                        if i == 0 {
+                            first_key = k.clone();
+                        }
+                        probs.insert(k.clone(), json!(1.0 / n));
+                    }
+                    answers.insert(
+                        qid.clone(),
+                        json!({
+                            "type": "choice",
+                            "choice": first_key,
+                            "probabilities": Value::Object(probs),
+                        }),
+                    );
+                }
+                Some("noul") => {
+                    answers.insert(qid.clone(), json!({"type": "noul", "noul": 0.6}));
+                }
+                other => panic!("unexpected question type: {other:?}"),
+            }
+        }
+        Ok(JevResponse {
+            answers,
+            input_tokens: 100,
+        })
     }
 }
 
@@ -195,6 +275,12 @@ fn recall_drops_sections() {
     assert!(dropped.get("banished").is_none());
     assert!(dropped.get("your_deck").is_none());
     assert_eq!(dropped["your_deck_count"], 2);
+
+    assert_eq!(phase_name(0x04), "Main Phase 1");
+    assert_eq!(
+        serde_json::to_value(Recall::FULL).unwrap(),
+        json!({"graves": true, "banished": true, "my_deck": true})
+    );
 }
 
 #[test]
@@ -203,10 +289,31 @@ fn one_plan_uses_labels_in_given_order() {
     let board = Board::default();
     let d = select_card_decision(&db, &[100, 101, 102], false, 1, 1);
     let order = [2, 0, 1];
-    let Plan::One(req) = plan(&view_for(&d, &board, None), &db, Recall::FULL, &order) else {
-        panic!("expected Plan::One");
-    };
-    let criteria = req.questions["pick"]["criteria"].as_object().unwrap();
+    let mut fake = FakeJev::new(vec![Ok(choice_resp(
+        "pick",
+        &[
+            (&d.options[0].label, 0.2),
+            (&d.options[1].label, 0.3),
+            (&d.options[2].label, 0.5),
+        ],
+        150,
+    ))]);
+
+    let res = query_decision(
+        &mut fake,
+        &view_for(&d, &board, None),
+        &db,
+        Recall::FULL,
+        &order,
+    )
+    .unwrap();
+    assert_eq!(res.plan, "one");
+    assert_eq!(res.calls.len(), 1);
+    assert_eq!(res.total_tokens, 150);
+
+    let criteria = res.calls[0].request.questions["pick"]["criteria"]
+        .as_object()
+        .unwrap();
     let keys: Vec<&str> = criteria.keys().map(String::as_str).collect();
     assert_eq!(
         keys,
@@ -216,6 +323,20 @@ fn one_plan_uses_labels_in_given_order() {
             d.options[1].label.as_str(),
         ]
     );
+    match res.scored {
+        ScoredOptions::Choice {
+            indices,
+            probs,
+            optional,
+        } => {
+            assert_eq!(indices, vec![2, 0, 1]);
+            assert!(!optional);
+            assert!((probs[0] - 0.5).abs() < 1e-9);
+            assert!((probs[1] - 0.2).abs() < 1e-9);
+            assert!((probs[2] - 0.3).abs() < 1e-9);
+        }
+        other => panic!("expected ScoredOptions::Choice, got {other:?}"),
+    }
 }
 
 #[test]
@@ -223,13 +344,45 @@ fn optional_pick_adds_do_nothing() {
     let (_dir, db) = make_db(&[(100, "Alpha", ""), (101, "Beta", "")]);
     let board = Board::default();
     let d = select_card_decision(&db, &[100, 101], true, 0, 1);
-    let Plan::One(req) = plan(&view_for(&d, &board, None), &db, Recall::FULL, &[1, 0]) else {
-        panic!("expected Plan::One");
-    };
-    let criteria = req.questions["pick"]["criteria"].as_object().unwrap();
+    let mut fake = FakeJev::new(vec![Ok(choice_resp(
+        "pick",
+        &[
+            (&d.options[0].label, 0.1),
+            (&d.options[1].label, 0.2),
+            (DO_NOTHING_KEY, 0.7),
+        ],
+        90,
+    ))]);
+
+    let res = query_decision(
+        &mut fake,
+        &view_for(&d, &board, None),
+        &db,
+        Recall::FULL,
+        &[1, 0],
+    )
+    .unwrap();
+    assert_eq!(res.plan, "one");
+    assert_eq!(res.calls.len(), 1);
+    let criteria = res.calls[0].request.questions["pick"]["criteria"]
+        .as_object()
+        .unwrap();
     let keys: Vec<&str> = criteria.keys().map(String::as_str).collect();
     assert_eq!(keys.last().copied(), Some(DO_NOTHING_KEY));
     assert_eq!(keys.len(), 3);
+    match res.scored {
+        ScoredOptions::Choice {
+            indices,
+            probs,
+            optional,
+        } => {
+            assert_eq!(indices, vec![1, 0]);
+            assert!(optional);
+            assert_eq!(probs.len(), 3);
+            assert!((probs[2] - 0.7).abs() < 1e-9);
+        }
+        other => panic!("expected ScoredOptions::Choice, got {other:?}"),
+    }
 }
 
 #[test]
@@ -247,14 +400,37 @@ fn three_hundred_options_are_chunked() {
     let d = select_card_decision(&db, &ids, false, 1, 1);
     let order: Vec<usize> = (0..300).collect();
 
-    let Plan::Chunked { first, chunks } =
-        plan(&view_for(&d, &board, None), &db, Recall::FULL, &order)
-    else {
-        panic!("expected Plan::Chunked");
+    let label_a = d.options[0].label.clone();
+    let label_b = d.options[255].label.clone();
+    let mut answers1 = Map::new();
+    answers1.insert(
+        "pick0".into(),
+        json!({"type": "choice", "choice": label_a, "probabilities": {label_a.clone(): 0.9}}),
+    );
+    answers1.insert(
+        "pick1".into(),
+        json!({"type": "choice", "choice": label_b, "probabilities": {label_b.clone(): 0.8}}),
+    );
+    let resp1 = JevResponse {
+        answers: answers1,
+        input_tokens: 1200,
     };
-    assert_eq!(chunks.len(), 2);
-    assert_eq!(chunks[0].len(), 255);
-    assert_eq!(chunks[1].len(), 45);
+    let resp2 = choice_resp("pick", &[(&label_a, 0.3), (&label_b, 0.7)], 400);
+    let mut fake = FakeJev::new(vec![Ok(resp1), Ok(resp2)]);
+
+    let res = query_decision(
+        &mut fake,
+        &view_for(&d, &board, None),
+        &db,
+        Recall::FULL,
+        &order,
+    )
+    .unwrap();
+    assert_eq!(res.plan, "chunked");
+    assert_eq!(res.calls.len(), 2);
+    assert_eq!(res.total_tokens, 1600);
+
+    let first = &res.calls[0].request;
     assert_eq!(first.questions.len(), 2);
     assert_eq!(
         first.questions["pick0"]["criteria"]
@@ -271,7 +447,7 @@ fn three_hundred_options_are_chunked() {
         45
     );
 
-    let second = final_request(&view_for(&d, &board, None), &db, Recall::FULL, &[0, 255]);
+    let second = &res.calls[1].request;
     assert_eq!(second.questions.len(), 1);
     assert_eq!(
         second.questions["pick"]["criteria"]
@@ -280,6 +456,75 @@ fn three_hundred_options_are_chunked() {
             .len(),
         2
     );
+
+    match res.scored {
+        ScoredOptions::Choice {
+            indices,
+            probs,
+            optional,
+        } => {
+            assert_eq!(indices, vec![0, 255]);
+            assert!(!optional);
+            assert!((probs[0] - 0.3).abs() < 1e-9);
+            assert!((probs[1] - 0.7).abs() < 1e-9);
+        }
+        other => panic!("expected ScoredOptions::Choice, got {other:?}"),
+    }
+}
+
+#[test]
+fn chunked_call_2_propagates_trimmed_recall_and_fits_limits() {
+    let cards: Vec<(u32, String, String)> = (1..=300)
+        .map(|i| {
+            (
+                1000 + i,
+                format!("Very Long Archetype Card Name {i:03}"),
+                String::new(),
+            )
+        })
+        .collect();
+    let refs: Vec<(u32, &str, &str)> = cards
+        .iter()
+        .map(|(id, n, d)| (*id, n.as_str(), d.as_str()))
+        .collect();
+    let (_dir, db) = make_db(&refs);
+    let ids: Vec<u32> = (1..=300).map(|i| 1000 + i).collect();
+    let d = select_card_decision(&db, &ids, true, 0, 1);
+    let order: Vec<usize> = (0..300).collect();
+
+    // Huge graveyard pushes Call 1 past QUESTION_TOKEN_LIMIT under Recall::FULL;
+    // dropping memory makes both Call 1 and Call 2 fit, and Call 2 must inherit
+    // the trimmed recall rather than re-adding memory sections.
+    let mut big_grave_board = Board::default();
+    big_grave_board.players[0].grave = vec![Some(card(1001, 0, true)); 4_000];
+    let full_st = state(&view_for(&d, &big_grave_board, None), &db, Recall::FULL);
+    assert!(
+        serde_json::to_vec(&full_st).unwrap().len() / 2 > 30_000,
+        "test setup must exceed QUESTION_TOKEN_LIMIT under Recall::FULL"
+    );
+
+    let mut echo = EchoJev;
+    let res = query_decision(
+        &mut echo,
+        &view_for(&d, &big_grave_board, None),
+        &db,
+        Recall::FULL,
+        &order,
+    )
+    .unwrap();
+    assert_eq!(res.plan, "chunked");
+    assert_eq!(res.calls.len(), 2);
+    for (ci, call) in res.calls.iter().enumerate() {
+        assert!(
+            call.request.state.get("your_graveyard").is_none(),
+            "call {ci} should keep memory dropped"
+        );
+        assert!(
+            worst_case_tokens(&call.request) <= 60_000,
+            "call {ci} exceeded request token limit"
+        );
+    }
+    assert!(worst_case_tokens(&res.calls[1].request) <= 30_000);
 }
 
 #[test]
@@ -287,14 +532,27 @@ fn multi_pick_is_one_noul_per_option() {
     let (_dir, db) = make_db(&[(100, "Alpha", ""), (101, "Beta", ""), (102, "Gamma", "")]);
     let board = Board::default();
     let d = select_card_decision(&db, &[100, 101, 102], false, 1, 2);
-    let Plan::Many(req) = plan(
+    let mut fake = FakeJev::new(vec![Ok(noul_resp(&[0.2, 0.9, 0.6], 210))]);
+
+    let res = query_decision(
+        &mut fake,
         &view_for(&d, &board, Some("Select cards")),
         &db,
         Recall::FULL,
         &[2, 0, 1],
-    ) else {
-        panic!("expected Plan::Many");
-    };
+    )
+    .unwrap();
+    assert_eq!(res.plan, "many");
+    assert_eq!(res.calls.len(), 1);
+    assert_eq!(res.total_tokens, 210);
+    assert_eq!(
+        res.scored,
+        ScoredOptions::Multi {
+            probs: vec![0.2, 0.9, 0.6]
+        }
+    );
+
+    let req = &res.calls[0].request;
     assert_eq!(req.questions.len(), 3);
     let expected_opts: Vec<&str> = [2, 0, 1]
         .iter()
@@ -351,23 +609,36 @@ fn many_plan_request_bytes_grow_linearly() {
         .collect();
     let (_dir, db) = make_db(&refs);
     let board = Board::default();
+    let mut echo = EchoJev;
 
     let ids20: Vec<u32> = (1..=20).map(|i| 2000 + i).collect();
     let d20 = select_card_decision(&db, &ids20, false, 1, 2);
     let order20: Vec<usize> = (0..20).rev().collect();
-    let Plan::Many(req20) = plan(&view_for(&d20, &board, None), &db, Recall::FULL, &order20) else {
-        panic!("expected Plan::Many for 20 options");
-    };
+    let res20 = query_decision(
+        &mut echo,
+        &view_for(&d20, &board, None),
+        &db,
+        Recall::FULL,
+        &order20,
+    )
+    .unwrap();
+    assert_eq!(res20.plan, "many");
 
     let ids40: Vec<u32> = (1..=40).map(|i| 2000 + i).collect();
     let d40 = select_card_decision(&db, &ids40, false, 1, 2);
     let order40: Vec<usize> = (0..40).rev().collect();
-    let Plan::Many(req40) = plan(&view_for(&d40, &board, None), &db, Recall::FULL, &order40) else {
-        panic!("expected Plan::Many for 40 options");
-    };
+    let res40 = query_decision(
+        &mut echo,
+        &view_for(&d40, &board, None),
+        &db,
+        Recall::FULL,
+        &order40,
+    )
+    .unwrap();
+    assert_eq!(res40.plan, "many");
 
-    let bytes20 = serde_json::to_vec(&req20).unwrap().len() as f64;
-    let bytes40 = serde_json::to_vec(&req40).unwrap().len() as f64;
+    let bytes20 = serde_json::to_vec(&res20.calls[0].request).unwrap().len() as f64;
+    let bytes40 = serde_json::to_vec(&res40.calls[0].request).unwrap().len() as f64;
     assert!(
         bytes40 < 2.3 * bytes20,
         "Plan::Many should grow linearly: 20 opts={bytes20} B, 40 opts={bytes40} B (ratio={:.2}x)",
@@ -386,27 +657,46 @@ fn multi_select_over_64_options_is_skipped() {
         .collect();
     let (_dir, db) = make_db(&refs);
     let board = Board::default();
+    let mut echo = EchoJev;
 
     // Exactly 64 options is at the question limit and still fits.
     let ids64: Vec<u32> = (1..=64).map(|i| 3000 + i).collect();
     let d64 = select_card_decision(&db, &ids64, false, 1, 2);
     let order64: Vec<usize> = (0..64).collect();
-    let Plan::Many(req64) = plan(&view_for(&d64, &board, None), &db, Recall::FULL, &order64) else {
-        panic!("expected Plan::Many for 64 options");
-    };
+    let res64 = query_decision(
+        &mut echo,
+        &view_for(&d64, &board, None),
+        &db,
+        Recall::FULL,
+        &order64,
+    )
+    .unwrap();
+    assert_eq!(res64.plan, "many");
     assert_eq!(MAX_QUESTIONS_PER_REQUEST, 64);
-    assert_eq!(req64.questions.len(), MAX_QUESTIONS_PER_REQUEST);
+    assert_eq!(
+        res64.calls[0].request.questions.len(),
+        MAX_QUESTIONS_PER_REQUEST
+    );
 
-    // 65 and 80 options exceed MAX_QUESTIONS_PER_REQUEST (64) -> Plan::Skip.
+    // 65 and 80 options exceed MAX_QUESTIONS_PER_REQUEST (64) -> Skipped with 0 calls.
     for count in [65usize, 80] {
         let ids: Vec<u32> = (1..=count as u32).map(|i| 3000 + i).collect();
         let d = select_card_decision(&db, &ids, false, 1, 2);
         let order: Vec<usize> = (0..count).collect();
-        let planned = plan(&view_for(&d, &board, None), &db, Recall::FULL, &order);
-        assert!(
-            matches!(planned, Plan::Skip),
-            "expected Plan::Skip for {count} multi-select options, got {planned:?}"
-        );
+        let mut fake = FakeJev::new(vec![]);
+        let res = query_decision(
+            &mut fake,
+            &view_for(&d, &board, None),
+            &db,
+            Recall::FULL,
+            &order,
+        )
+        .unwrap();
+        assert_eq!(res.scored, ScoredOptions::Skipped);
+        assert_eq!(res.plan, "skip");
+        assert!(res.calls.is_empty());
+        assert_eq!(res.total_tokens, 0);
+        assert!(fake.requests().is_empty());
     }
 }
 
@@ -417,7 +707,7 @@ fn fits_limits_uses_calibrated_per_question_token_bound() {
 
     // ~2,200 cards in hand (~70 KB): under bytes/3 (~23k <= 30k) it would slip past
     // QUESTION_TOKEN_LIMIT, but under the calibrated worst_case_tokens (~35k > 30k)
-    // it must be rejected (and since hand is non-memory, it falls back to Plan::Skip).
+    // it must be rejected (and since hand is non-memory, it falls back to Skipped).
     let mut big_hand_board = Board::default();
     big_hand_board.players[0].hand = vec![Some(card(100, 0, false)); 2_200];
     let st = state(&view_for(&d, &big_hand_board, None), &db, Recall::FULL);
@@ -426,15 +716,18 @@ fn fits_limits_uses_calibrated_per_question_token_bound() {
         state_bytes.div_ceil(3) < 30_000 && state_bytes.div_ceil(2) > 30_000,
         "test setup should sit between bytes/3 and bytes/2 of 30k (state_bytes={state_bytes})"
     );
-    assert!(matches!(
-        plan(
-            &view_for(&d, &big_hand_board, None),
-            &db,
-            Recall::FULL,
-            &[0, 1]
-        ),
-        Plan::Skip
-    ));
+    let mut fake = FakeJev::new(vec![]);
+    let res = query_decision(
+        &mut fake,
+        &view_for(&d, &big_hand_board, None),
+        &db,
+        Recall::FULL,
+        &[0, 1],
+    )
+    .unwrap();
+    assert_eq!(res.scored, ScoredOptions::Skipped);
+    assert_eq!(res.plan, "skip");
+    assert!(res.calls.is_empty());
 }
 
 #[test]
@@ -446,32 +739,40 @@ fn size_guard_drops_memory_then_skips_when_oversized() {
     //    dropping memory sections makes it fit.
     let mut big_grave_board = Board::default();
     big_grave_board.players[0].grave = vec![Some(card(100, 0, true)); 4_000];
-    let Plan::One(req) = plan(
+    let mut echo = EchoJev;
+    let res = query_decision(
+        &mut echo,
         &view_for(&d, &big_grave_board, None),
         &db,
         Recall::FULL,
         &[0, 1],
-    ) else {
-        panic!("expected Plan::One after dropping memory sections");
-    };
+    )
+    .unwrap();
+    assert_eq!(res.plan, "one");
+    assert_eq!(res.calls.len(), 1);
+    let req = &res.calls[0].request;
     assert!(req.state.get("your_graveyard").is_none());
     assert!(req.state.get("opponent_graveyard").is_none());
     assert!(req.state.get("banished").is_none());
     assert!(req.state.get("your_deck").is_none());
-    assert!(worst_case_tokens(&req) <= 30_000);
+    assert!(worst_case_tokens(req) <= 30_000);
 
-    // 2. Huge hand (non-memory) still exceeds 30,000 tokens without memory -> Plan::Skip.
+    // 2. Huge hand (non-memory) still exceeds 30,000 tokens without memory -> Skipped.
     let mut big_hand_board = Board::default();
     big_hand_board.players[0].hand = vec![Some(card(100, 0, false)); 4_000];
-    assert!(matches!(
-        plan(
-            &view_for(&d, &big_hand_board, None),
-            &db,
-            Recall::FULL,
-            &[0, 1]
-        ),
-        Plan::Skip
-    ));
+    let mut fake = FakeJev::new(vec![]);
+    let skipped = query_decision(
+        &mut fake,
+        &view_for(&d, &big_hand_board, None),
+        &db,
+        Recall::FULL,
+        &[0, 1],
+    )
+    .unwrap();
+    assert_eq!(skipped.scored, ScoredOptions::Skipped);
+    assert_eq!(skipped.plan, "skip");
+    assert!(skipped.calls.is_empty());
+    assert_eq!(skipped.total_tokens, 0);
 }
 
 #[test]
@@ -517,28 +818,25 @@ fn sort_is_skipped() {
     .unwrap()
     .unwrap();
 
-    assert!(matches!(
-        plan(
-            &view_for(&sort_card, &board, None),
+    for (dec, ord) in [
+        (&sort_card, &[0usize, 1][..]),
+        (&sort_chain, &[0, 1][..]),
+        (&rps, &[0, 1, 2][..]),
+    ] {
+        let mut fake = FakeJev::new(vec![]);
+        let res = query_decision(
+            &mut fake,
+            &view_for(dec, &board, None),
             &db,
             Recall::FULL,
-            &[0, 1]
-        ),
-        Plan::Skip
-    ));
-    assert!(matches!(
-        plan(
-            &view_for(&sort_chain, &board, None),
-            &db,
-            Recall::FULL,
-            &[0, 1]
-        ),
-        Plan::Skip
-    ));
-    assert!(matches!(
-        plan(&view_for(&rps, &board, None), &db, Recall::FULL, &[0, 1, 2]),
-        Plan::Skip
-    ));
+            ord,
+        )
+        .unwrap();
+        assert_eq!(res.scored, ScoredOptions::Skipped);
+        assert_eq!(res.plan, "skip");
+        assert!(res.calls.is_empty());
+        assert_eq!(res.total_tokens, 0);
+    }
 }
 
 #[test]
@@ -610,6 +908,7 @@ fn every_request_fits_limits() {
 
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/decisions");
     let mut checked = 0usize;
+    let mut echo = EchoJev;
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().and_then(|e| e.to_str()) != Some("bin") {
@@ -623,7 +922,9 @@ fn every_request_fits_limits() {
         let decision = Decision::parse(&msg, &db, &known).unwrap().unwrap();
         let order: Vec<usize> = (0..decision.options.len()).collect();
         let v = view_for(&decision, &board, Some("Select the card(s) to activate"));
-        let check_req = |req: &JevRequest| {
+        let res = query_decision(&mut echo, &v, &db, Recall::FULL, &order).unwrap();
+        for call in &res.calls {
+            let req = &call.request;
             assert!(
                 req.questions.len() <= MAX_QUESTIONS_PER_REQUEST,
                 "{}: questions.len()={} > {MAX_QUESTIONS_PER_REQUEST}",
@@ -650,11 +951,6 @@ fn every_request_fits_limits() {
                     path.display()
                 );
             }
-        };
-        match plan(&v, &db, Recall::FULL, &order) {
-            Plan::One(req) | Plan::Many(req) => check_req(&req),
-            Plan::Chunked { first, .. } => check_req(&first),
-            Plan::Skip => {}
         }
         checked += 1;
     }

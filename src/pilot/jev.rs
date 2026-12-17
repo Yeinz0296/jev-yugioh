@@ -3,8 +3,8 @@
 use super::{Choice, DecisionView, GreedyPilot, Pilot, PilotProfile};
 use crate::data::cards::CardDb;
 use crate::engine::decision::Decision;
-use crate::jev::questions::{self, Plan, Recall, DO_NOTHING_KEY, MAX_CHOICE_OPTIONS};
-use crate::jev::{JevApi, JevResponse};
+use crate::jev::questions::{self, Recall, ScoredOptions, DO_NOTHING_KEY};
+use crate::jev::JevApi;
 use anyhow::Result;
 use rand_chacha::rand_core::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -86,8 +86,8 @@ impl<'a, A: JevApi> JevPilot<'a, A> {
     fn resolve_choice(
         &mut self,
         view: &DecisionView<'_>,
-        resp: &JevResponse,
         option_order: &[usize],
+        probs: &[f64],
         optional: bool,
     ) -> Result<SinglePickOutcome> {
         let mut keys: Vec<String> = option_order
@@ -100,17 +100,16 @@ impl<'a, A: JevApi> JevPilot<'a, A> {
             mapped.push(None);
         }
 
-        let probs = questions::choice_probs(resp, "pick", &keys)?;
-        let jev_top_pos = argmax(&probs);
+        let jev_top_pos = argmax(probs);
         let jev_top = Some(keys[jev_top_pos].clone());
 
         let picked_pos = if self.profile.temperature <= 0.0 {
             jev_top_pos
         } else {
-            sample_temperature(&mut self.rng, &probs, self.profile.temperature)
+            sample_temperature(&mut self.rng, probs, self.profile.temperature)
         };
         let temp_changed = picked_pos != jev_top_pos;
-        let top_probs = top_k_probs(&keys, &probs, TOP_PROBS_LIMIT);
+        let top_probs = top_k_probs(&keys, probs, TOP_PROBS_LIMIT);
 
         let candidate = match mapped[picked_pos] {
             Some(idx) => vec![idx],
@@ -138,18 +137,13 @@ impl<'a, A: JevApi> JevPilot<'a, A> {
         }
     }
 
-    fn resolve_many(
-        &mut self,
-        view: &DecisionView<'_>,
-        resp: &JevResponse,
-    ) -> Result<SinglePickOutcome> {
+    fn resolve_many(&mut self, view: &DecisionView<'_>, q: &[f64]) -> Result<SinglePickOutcome> {
         let d = view.decision;
         let n = d.options.len();
-        let q = questions::noul_probs(resp, n)?;
         let keys: Vec<String> = d.options.iter().map(|o| o.label.clone()).collect();
-        let top_probs = top_k_probs(&keys, &q, TOP_PROBS_LIMIT);
+        let top_probs = top_k_probs(&keys, q, TOP_PROBS_LIMIT);
 
-        let jev_top = (!keys.is_empty()).then(|| keys[argmax(&q)].clone());
+        let jev_top = (!keys.is_empty()).then(|| keys[argmax(q)].clone());
         let k = q.iter().filter(|&&p| p > 0.5).count().clamp(d.min, d.max);
 
         let mut base_rank: Vec<usize> = (0..n).collect();
@@ -266,9 +260,12 @@ impl<A: JevApi> Pilot for JevPilot<'_, A> {
         let mut order: Vec<usize> = (0..n).collect();
         shuffle(&mut self.rng, &mut order);
 
-        let planned = questions::plan(view, self.db, recall, &order);
-        let (mut outcome, tokens, calls, skipped) = match planned {
-            Plan::Skip => {
+        let query = questions::query_decision(&mut self.api, view, self.db, recall, &order)?;
+        let tokens = query.total_tokens;
+        let calls = query.calls.len() as u32;
+
+        let mut outcome = match query.scored {
+            ScoredOptions::Skipped => {
                 let greedy = GreedyPilot::new(self.db).decide(view)?;
                 let note = json!({
                     "profile": self.profile.name,
@@ -276,8 +273,8 @@ impl<A: JevApi> Pilot for JevPilot<'_, A> {
                     "effect": Value::Null,
                     "forgot": forgot,
                     "probs": Map::<String, Value>::new(),
-                    "tokens": 0u64,
-                    "calls": 0u32,
+                    "tokens": tokens,
+                    "calls": calls,
                     "fallback": false,
                     "skipped": true,
                 });
@@ -287,45 +284,12 @@ impl<A: JevApi> Pilot for JevPilot<'_, A> {
                     note: Some(note),
                 });
             }
-            Plan::One(req) => {
-                let resp = self.api.ask(&req)?;
-                let tokens = resp.input_tokens;
-                let optional = view.decision.min == 0;
-                let out = self.resolve_choice(view, &resp, &order, optional)?;
-                (out, tokens, 1u32, false)
-            }
-            Plan::Chunked { first, chunks } => {
-                let resp1 = self.api.ask(&first)?;
-                let mut tokens = resp1.input_tokens;
-                let mut winners = Vec::with_capacity(chunks.len());
-                for (ci, chunk) in chunks.iter().enumerate() {
-                    let ckeys: Vec<String> = chunk
-                        .iter()
-                        .map(|&idx| view.decision.options[idx].label.clone())
-                        .collect();
-                    let cprobs = questions::choice_probs(&resp1, &format!("pick{ci}"), &ckeys)?;
-                    winners.push(chunk[argmax(&cprobs)]);
-                }
-                let effective_recall = Recall {
-                    graves: recall.graves && first.state.get("your_graveyard").is_some(),
-                    banished: recall.banished && first.state.get("banished").is_some(),
-                    my_deck: recall.my_deck && first.state.get("your_deck").is_some(),
-                };
-                let second = questions::final_request(view, self.db, effective_recall, &winners);
-                let resp2 = self.api.ask(&second)?;
-                tokens = tokens.saturating_add(resp2.input_tokens);
-                let optional = view.decision.min == 0;
-                let limit = MAX_CHOICE_OPTIONS - usize::from(optional);
-                let capped = &winners[..winners.len().min(limit)];
-                let out = self.resolve_choice(view, &resp2, capped, optional)?;
-                (out, tokens, 2u32, false)
-            }
-            Plan::Many(req) => {
-                let resp = self.api.ask(&req)?;
-                let tokens = resp.input_tokens;
-                let out = self.resolve_many(view, &resp)?;
-                (out, tokens, 1u32, false)
-            }
+            ScoredOptions::Choice {
+                indices,
+                probs,
+                optional,
+            } => self.resolve_choice(view, &indices, &probs, optional)?,
+            ScoredOptions::Multi { probs } => self.resolve_many(view, &probs)?,
         };
 
         let error_fired = self.draw_chance(self.profile.error_rate);
@@ -355,7 +319,7 @@ impl<A: JevApi> Pilot for JevPilot<'_, A> {
             "tokens": tokens,
             "calls": calls,
             "fallback": outcome.fallback,
-            "skipped": skipped,
+            "skipped": false,
         });
 
         Ok(Choice {

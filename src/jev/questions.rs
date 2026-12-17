@@ -1,7 +1,7 @@
 //! The single file holding all Jev question wording, state serialization
 //! (including hidden-information filtering), chunking, and probability parsing.
 
-use super::{worst_case_tokens, JevRequest, JevResponse};
+use super::{worst_case_tokens, JevApi, JevRequest, JevResponse};
 use crate::data::cards::{CardDb, CardId};
 use crate::engine::board::{CardState, Side};
 use crate::engine::decision::{Action, CardRef, DecisionKind};
@@ -9,6 +9,7 @@ use crate::engine::labels;
 use crate::pilot::DecisionView;
 use anyhow::{bail, Result};
 use ocg_sys as sys;
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
@@ -64,7 +65,7 @@ const ACTION_NOTES: &[(Action, &str)] = &[
 ];
 
 /// Which memory sections of the board state are included for one Decision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Recall {
     pub graves: bool,
     pub banished: bool,
@@ -85,9 +86,42 @@ impl Default for Recall {
     }
 }
 
-/// How a single Decision maps onto Jev request(s).
+/// One request/response exchange made against [`JevApi`].
 #[derive(Debug, Clone, PartialEq)]
-pub enum Plan {
+pub struct JevCallRecord {
+    pub request: JevRequest,
+    pub response: JevResponse,
+}
+
+/// Parsed probability output returned by [`query_decision`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScoredOptions {
+    /// Probabilities aligned to `indices`, plus an optional trailing [`DO_NOTHING_KEY`]
+    /// entry when `optional` is true.
+    Choice {
+        indices: Vec<usize>,
+        probs: Vec<f64>,
+        optional: bool,
+    },
+    /// Independent selection probabilities aligned to engine option indices `0..n`.
+    Multi {
+        probs: Vec<f64>,
+    },
+    Skipped,
+}
+
+/// Full outcome of executing a Decision's Jev query plan (0..N calls).
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryResult {
+    pub scored: ScoredOptions,
+    /// `"one" | "chunked" | "many" | "skip"`.
+    pub plan: &'static str,
+    pub calls: Vec<JevCallRecord>,
+    pub total_tokens: u64,
+}
+
+/// Internal plan mapping a single Decision onto Jev request(s).
+enum Plan {
     One(JevRequest),
     Chunked {
         first: JevRequest,
@@ -101,7 +135,8 @@ fn you_label(me: u8) -> String {
     format!("player {me}")
 }
 
-fn phase_name(phase: u32) -> &'static str {
+/// Human-readable Yu-Gi-Oh phase label for an engine `PHASE_*` bitmask.
+pub fn phase_name(phase: u32) -> &'static str {
     match phase {
         0 => "Start",
         0x01 => "Draw Phase",
@@ -488,39 +523,192 @@ fn build_plan(view: &DecisionView<'_>, db: &CardDb, recall: Recall, order: &[usi
     }
 }
 
-/// Plans how to ask Jev about `view`, ordering options according to `order`.
-/// Enforces [`MAX_QUESTIONS_PER_REQUEST`] (64) and conservative token limits
-/// (60k per request, 30k per question): if exceeded, drops memory sections
-/// (`Recall` all false); if still over any limit, returns [`Plan::Skip`].
-pub fn plan(view: &DecisionView<'_>, db: &CardDb, recall: Recall, order: &[usize]) -> Plan {
+fn fit_with_recall(
+    build: impl Fn(Recall) -> JevRequest,
+    recall: Recall,
+) -> Option<(JevRequest, Recall)> {
+    let req = build(recall);
+    if fits_limits(&req) {
+        return Some((req, recall));
+    }
+    if recall != EMPTY_RECALL {
+        let trimmed = build(EMPTY_RECALL);
+        if fits_limits(&trimmed) {
+            return Some((trimmed, EMPTY_RECALL));
+        }
+    }
+    None
+}
+
+fn plan(view: &DecisionView<'_>, db: &CardDb, recall: Recall, order: &[usize]) -> (Plan, Recall) {
     let built = build_plan(view, db, recall, order);
     if plan_request(&built).is_none_or(fits_limits) {
-        return built;
+        return (built, recall);
     }
     if recall != EMPTY_RECALL {
         let trimmed = build_plan(view, db, EMPTY_RECALL, order);
         if plan_request(&trimmed).is_none_or(fits_limits) {
-            return trimmed;
+            return (trimmed, EMPTY_RECALL);
         }
     }
-    Plan::Skip
+    (Plan::Skip, EMPTY_RECALL)
 }
 
-/// Builds the second Choice request over chunk `winners` from a `Plan::Chunked` call.
-pub fn final_request(
+fn choice_keys(view: &DecisionView<'_>, indices: &[usize], optional: bool) -> Vec<String> {
+    let mut keys: Vec<String> = indices
+        .iter()
+        .map(|&idx| view.decision.options[idx].label.clone())
+        .collect();
+    if optional {
+        keys.push(DO_NOTHING_KEY.to_string());
+    }
+    keys
+}
+
+fn argmax(probs: &[f64]) -> usize {
+    let mut best_i = 0;
+    let mut best_v = f64::NEG_INFINITY;
+    for (i, &p) in probs.iter().enumerate() {
+        if p > best_v {
+            best_v = p;
+            best_i = i;
+        }
+    }
+    best_i
+}
+
+fn final_request(
     view: &DecisionView<'_>,
     db: &CardDb,
     recall: Recall,
-    winners: &[usize],
+    capped: &[usize],
+    optional: bool,
 ) -> JevRequest {
-    let optional = view.decision.min == 0;
-    let limit = MAX_CHOICE_OPTIONS - usize::from(optional);
-    let capped = &winners[..winners.len().min(limit)];
     let mut questions = Map::new();
     questions.insert("pick".into(), choice_question(view, capped, optional));
     JevRequest {
         state: state(view, db, recall),
         questions,
+    }
+}
+
+fn finish_chunked_with<A: JevApi + ?Sized>(
+    api: &mut A,
+    call1: JevCallRecord,
+    build_second: impl Fn(Recall) -> JevRequest,
+    effective_recall: Recall,
+    view: &DecisionView<'_>,
+    capped: &[usize],
+    optional: bool,
+) -> Result<QueryResult> {
+    let tokens1 = call1.response.input_tokens;
+    let Some((second, _)) = fit_with_recall(build_second, effective_recall) else {
+        return Ok(QueryResult {
+            scored: ScoredOptions::Skipped,
+            plan: "skip",
+            calls: vec![call1],
+            total_tokens: tokens1,
+        });
+    };
+    let resp2 = api.ask(&second)?;
+    let total_tokens = tokens1.saturating_add(resp2.input_tokens);
+    let keys = choice_keys(view, capped, optional);
+    let probs = choice_probs(&resp2, "pick", &keys)?;
+    Ok(QueryResult {
+        scored: ScoredOptions::Choice {
+            indices: capped.to_vec(),
+            probs,
+            optional,
+        },
+        plan: "chunked",
+        calls: vec![
+            call1,
+            JevCallRecord {
+                request: second,
+                response: resp2,
+            },
+        ],
+        total_tokens,
+    })
+}
+
+/// Plans, enforces [`MAX_QUESTIONS_PER_REQUEST`] (64) and token size limits on
+/// every request, executes 0..N calls via `api`, parses probabilities, and
+/// records every request/response exchange.
+pub fn query_decision<A: JevApi + ?Sized>(
+    api: &mut A,
+    view: &DecisionView<'_>,
+    db: &CardDb,
+    recall: Recall,
+    order: &[usize],
+) -> Result<QueryResult> {
+    let (planned, effective_recall) = plan(view, db, recall, order);
+    match planned {
+        Plan::Skip => Ok(QueryResult {
+            scored: ScoredOptions::Skipped,
+            plan: "skip",
+            calls: Vec::new(),
+            total_tokens: 0,
+        }),
+        Plan::One(req) => {
+            let resp = api.ask(&req)?;
+            let total_tokens = resp.input_tokens;
+            let optional = view.decision.min == 0;
+            let keys = choice_keys(view, order, optional);
+            let probs = choice_probs(&resp, "pick", &keys)?;
+            Ok(QueryResult {
+                scored: ScoredOptions::Choice {
+                    indices: order.to_vec(),
+                    probs,
+                    optional,
+                },
+                plan: "one",
+                calls: vec![JevCallRecord {
+                    request: req,
+                    response: resp,
+                }],
+                total_tokens,
+            })
+        }
+        Plan::Chunked { first, chunks } => {
+            let resp1 = api.ask(&first)?;
+            let mut winners = Vec::with_capacity(chunks.len());
+            for (ci, chunk) in chunks.iter().enumerate() {
+                let ckeys = choice_keys(view, chunk, false);
+                let cprobs = choice_probs(&resp1, &format!("pick{ci}"), &ckeys)?;
+                winners.push(chunk[argmax(&cprobs)]);
+            }
+            let optional = view.decision.min == 0;
+            let limit = MAX_CHOICE_OPTIONS - usize::from(optional);
+            let capped = &winners[..winners.len().min(limit)];
+            let call1 = JevCallRecord {
+                request: first,
+                response: resp1,
+            };
+            finish_chunked_with(
+                api,
+                call1,
+                |r| final_request(view, db, r, capped, optional),
+                effective_recall,
+                view,
+                capped,
+                optional,
+            )
+        }
+        Plan::Many(req) => {
+            let resp = api.ask(&req)?;
+            let total_tokens = resp.input_tokens;
+            let probs = noul_probs(&resp, view.decision.options.len())?;
+            Ok(QueryResult {
+                scored: ScoredOptions::Multi { probs },
+                plan: "many",
+                calls: vec![JevCallRecord {
+                    request: req,
+                    response: resp,
+                }],
+                total_tokens,
+            })
+        }
     }
 }
 
@@ -573,4 +761,100 @@ pub fn noul_probs(resp: &JevResponse, n: usize) -> Result<Vec<f64>> {
         out.push(p.clamp(0.0, 1.0));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::board::Board;
+    use crate::engine::decision::Decision;
+    use crate::engine::RawMessage;
+    use crate::jev::FakeJev;
+
+    #[test]
+    fn chunked_call_2_over_limits_is_skipped_without_sending() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cards.cdb");
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE datas(id integer primary key, ot integer, alias integer, setcode integer,
+                type integer, atk integer, def integer, level integer, race integer, attribute integer, category integer);
+             CREATE TABLE texts(id integer primary key, name text, desc text);
+             INSERT INTO datas VALUES (100, 3, 0, 0, 33, 2000, 1500, 4, 1, 1, 0);
+             INSERT INTO texts VALUES (100, 'Alpha', '');",
+        )
+        .unwrap();
+        let db = CardDb::open(&path).unwrap();
+
+        let mut body = vec![0u8, 0u8];
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&2u32.to_le_bytes());
+        for i in 0..2u32 {
+            body.extend_from_slice(&100u32.to_le_bytes());
+            body.push(0);
+            body.push(sys::LOCATION_HAND as u8);
+            body.extend_from_slice(&i.to_le_bytes());
+            body.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let d = Decision::parse(
+            &RawMessage {
+                kind: sys::MSG_SELECT_CARD as u8,
+                body,
+            },
+            &db,
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let board = Board::default();
+        let view = DecisionView {
+            decision: &d,
+            turn: 1,
+            phase: 0x04,
+            life_points: [8000, 8000],
+            me: 0,
+            board: &board,
+            prompt: None,
+        };
+
+        let call1 = JevCallRecord {
+            request: JevRequest {
+                state: json!({}),
+                questions: Map::new(),
+            },
+            response: JevResponse {
+                answers: Map::new(),
+                input_tokens: 777,
+            },
+        };
+        let huge_blob = "x".repeat(80_000);
+        let mut fake = FakeJev::new(vec![]);
+        let res = finish_chunked_with(
+            &mut fake,
+            call1,
+            |_| JevRequest {
+                state: json!({"huge": huge_blob}),
+                questions: {
+                    let mut q = Map::new();
+                    q.insert("pick".into(), json!({"type": "choice"}));
+                    q
+                },
+            },
+            Recall::FULL,
+            &view,
+            &[0, 1],
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(res.scored, ScoredOptions::Skipped);
+        assert_eq!(res.plan, "skip");
+        assert_eq!(res.calls.len(), 1);
+        assert_eq!(res.total_tokens, 777);
+        assert!(
+            fake.requests().is_empty(),
+            "oversized Call 2 must never be sent to JevApi"
+        );
+    }
 }

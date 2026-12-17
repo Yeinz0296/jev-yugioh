@@ -1,9 +1,10 @@
 use jev_yugioh::data::cards::{CardDb, CardId};
+use jev_yugioh::duel::{play_duel_with_engine, DuelOutcome, DuelRecord, DuelStart};
 use jev_yugioh::engine::board::{Board, CardState};
 use jev_yugioh::engine::decision::Decision;
-use jev_yugioh::engine::RawMessage;
+use jev_yugioh::engine::{RawMessage, ScriptedEngine};
 use jev_yugioh::jev::{Budget, BudgetedJev, FakeJev, JevResponse};
-use jev_yugioh::pilot::{DecisionView, JevPilot, Pilot, PilotProfile};
+use jev_yugioh::pilot::{DecisionView, GreedyPilot, JevPilot, Pilot, PilotProfile};
 use ocg_sys as sys;
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
@@ -37,13 +38,7 @@ fn make_db(cards: &[(u32, &str, &str)]) -> (tempfile::TempDir, CardDb) {
     (dir, db)
 }
 
-fn select_card_decision(
-    db: &CardDb,
-    ids: &[u32],
-    cancelable: bool,
-    min: u32,
-    max: u32,
-) -> Decision {
+fn select_card_msg(ids: &[u32], cancelable: bool, min: u32, max: u32) -> RawMessage {
     let mut body = vec![0u8 /* player 0 */, u8::from(cancelable)];
     body.extend_from_slice(&min.to_le_bytes());
     body.extend_from_slice(&max.to_le_bytes());
@@ -55,16 +50,22 @@ fn select_card_decision(
         body.extend_from_slice(&(i as u32).to_le_bytes());
         body.extend_from_slice(&0u32.to_le_bytes());
     }
-    Decision::parse(
-        &RawMessage {
-            kind: sys::MSG_SELECT_CARD as u8,
-            body,
-        },
-        db,
-        &[],
-    )
-    .unwrap()
-    .unwrap()
+    RawMessage {
+        kind: sys::MSG_SELECT_CARD as u8,
+        body,
+    }
+}
+
+fn select_card_decision(
+    db: &CardDb,
+    ids: &[u32],
+    cancelable: bool,
+    min: u32,
+    max: u32,
+) -> Decision {
+    Decision::parse(&select_card_msg(ids, cancelable, min, max), db, &[])
+        .unwrap()
+        .unwrap()
 }
 
 fn select_sum_exact_decision(
@@ -635,4 +636,133 @@ fn many_temperature_and_natural_error() {
     let c = p.decide(&view_for(&d, &board)).unwrap();
     assert!(d.encode(&c.picks).is_ok());
     assert_eq!(c.note.unwrap()["effect"], "error");
+}
+
+#[test]
+fn refactor_preserves_picks_and_duel_log_bytes() {
+    let cards: Vec<(u32, String, String)> = (1..=260)
+        .map(|i| (1000 + i, format!("Card {i:03}"), String::new()))
+        .collect();
+    let refs: Vec<(u32, &str, &str)> = cards
+        .iter()
+        .map(|(id, n, d)| (*id, n.as_str(), d.as_str()))
+        .collect();
+    let (_dir, db) = make_db(&refs);
+
+    let card_state = |id| CardState {
+        id: CardId(id),
+        position: sys::POS_FACEUP,
+        attack: 1500,
+        defense: 1200,
+        materials: 0,
+        public: true,
+    };
+    let mut board = Board::default();
+    board.players[0].grave = vec![Some(card_state(1001))];
+    board.players[1].grave = vec![Some(card_state(1002))];
+    board.players[0].banished = vec![Some(card_state(1003))];
+    board.players[0].deck = vec![Some(card_state(1004)), Some(card_state(1005))];
+
+    let ids_one = [1001, 1002, 1003];
+    let ids_opt = [1001, 1002];
+    let ids_chunked: Vec<u32> = (1..=260).map(|i| 1000 + i).collect();
+    let ids_many = [1001, 1002, 1003, 1004];
+
+    let d_one = select_card_decision(&db, &ids_one, false, 1, 1);
+    let d_opt = select_card_decision(&db, &ids_opt, true, 0, 1);
+    let d_chunked = select_card_decision(&db, &ids_chunked, false, 1, 1);
+
+    let resp_one = choice_resp(
+        "pick",
+        &[
+            (&d_one.options[0].label, 0.2),
+            (&d_one.options[1].label, 0.55),
+            (&d_one.options[2].label, 0.25),
+        ],
+        210,
+    );
+    let resp_opt = choice_resp(
+        "pick",
+        &[
+            (&d_opt.options[0].label, 0.15),
+            (&d_opt.options[1].label, 0.25),
+            ("Do nothing", 0.60),
+        ],
+        190,
+    );
+    let label_a = d_chunked.options[0].label.clone();
+    let label_b = d_chunked.options[259].label.clone();
+    let mut chunked_answers1 = Map::new();
+    for qid in ["pick0", "pick1"] {
+        chunked_answers1.insert(
+            qid.to_string(),
+            json!({
+                "type": "choice",
+                "choice": label_a,
+                "probabilities": {
+                    label_a.clone(): 0.75,
+                    label_b.clone(): 0.65,
+                },
+            }),
+        );
+    }
+    let resp_chunked_1 = JevResponse {
+        answers: chunked_answers1,
+        input_tokens: 1100,
+    };
+    let resp_chunked_2 = choice_resp("pick", &[(&label_a, 0.35), (&label_b, 0.65)], 380);
+    let resp_many = noul_resp(&[0.25, 0.85, 0.70, 0.15], 320);
+
+    let fake = FakeJev::new(vec![
+        Ok(resp_one),
+        Ok(resp_opt),
+        Ok(resp_chunked_1),
+        Ok(resp_chunked_2),
+        Ok(resp_many),
+    ]);
+    let mut p0 = JevPilot::new(fake, &db, PilotProfile::casual(), 42);
+    let mut p1 = GreedyPilot::new(&db);
+
+    let engine = ScriptedEngine::from_batches(vec![
+        vec![select_card_msg(&ids_one, false, 1, 1)],
+        vec![select_card_msg(&ids_opt, true, 0, 1)],
+        vec![select_card_msg(&ids_chunked, false, 1, 1)],
+        vec![select_card_msg(&ids_many, false, 1, 2)],
+        vec![RawMessage {
+            kind: sys::MSG_ROCK_PAPER_SCISSORS as u8,
+            body: vec![0],
+        }],
+        vec![RawMessage {
+            kind: sys::MSG_WIN as u8,
+            body: vec![0, 1],
+        }],
+    ])
+    .with_board(board);
+
+    let start = DuelStart {
+        seed: 42,
+        deck_sizes: [(40, 0), (40, 0)],
+        pilots: ["jev".into(), "greedy".into()],
+    };
+    let record = DuelRecord::start(Vec::new(), None, &start).unwrap();
+    let (result, buf) =
+        play_duel_with_engine(Ok(engine), &db, vec![], [&mut p0, &mut p1], record).unwrap();
+    assert_eq!(
+        result.outcome,
+        DuelOutcome::Win {
+            winner: 0,
+            reason: 1
+        }
+    );
+    assert_eq!(result.decisions, 5);
+    assert_eq!(p0.api().requests().len(), 5);
+
+    let golden: &[u8] = include_bytes!("fixtures/golden_jev_pilot_duel.jsonl");
+    assert_eq!(
+        buf.as_slice(),
+        golden,
+        "Duel log bytes diverged from pre-refactor golden fixture.\nactual:\n{}\nexpected:\n{}",
+        String::from_utf8_lossy(&buf),
+        String::from_utf8_lossy(golden),
+    );
 }
