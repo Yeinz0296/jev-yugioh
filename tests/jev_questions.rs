@@ -7,6 +7,7 @@ use jev_yugioh::engine::labels;
 use jev_yugioh::engine::{DuelSetup, EngineDuel, RawMessage};
 use jev_yugioh::jev::questions::{
     choice_probs, final_request, noul_probs, plan, state, Plan, Recall, DO_NOTHING_KEY,
+    MAX_QUESTIONS_PER_REQUEST,
 };
 use jev_yugioh::jev::{worst_case_tokens, JevRequest, JevResponse};
 use jev_yugioh::pilot::{DecisionView, GreedyPilot, Pilot};
@@ -299,6 +300,22 @@ fn multi_pick_is_one_noul_per_option() {
         .iter()
         .map(|&i| d.options[i].label.as_str())
         .collect();
+    let state_opts: Vec<&str> = req.state["selection_options"]
+        .as_array()
+        .expect("Plan::Many must place selection_options once in state")
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(state_opts, expected_opts);
+    let state_json = serde_json::to_string(&req.state).unwrap();
+    for label in &expected_opts {
+        assert_eq!(
+            state_json.matches(label).count(),
+            1,
+            "state should contain option label '{label}' exactly once: {state_json}"
+        );
+    }
+
     for i in 0..3 {
         let q = &req.questions[&format!("o{i}")];
         assert_eq!(q["type"], "noul");
@@ -312,14 +329,112 @@ fn multi_pick_is_one_noul_per_option() {
             select.contains('1') && select.contains('2'),
             "select wording should mention min=1 and max=2: {select}"
         );
-        let listed: Vec<&str> = q["instructions"]["options"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        assert_eq!(listed, expected_opts);
+        assert!(
+            select.contains("`selection_options`"),
+            "select wording should point to `selection_options`: {select}"
+        );
+        assert!(
+            q["instructions"].get("options").is_none(),
+            "Noul instructions must not repeat options list: {q}"
+        );
     }
+}
+
+#[test]
+fn many_plan_request_bytes_grow_linearly() {
+    let cards: Vec<(u32, String, String)> = (1..=40)
+        .map(|i| (2000 + i, format!("Monster Card {i:02}"), String::new()))
+        .collect();
+    let refs: Vec<(u32, &str, &str)> = cards
+        .iter()
+        .map(|(id, n, d)| (*id, n.as_str(), d.as_str()))
+        .collect();
+    let (_dir, db) = make_db(&refs);
+    let board = Board::default();
+
+    let ids20: Vec<u32> = (1..=20).map(|i| 2000 + i).collect();
+    let d20 = select_card_decision(&db, &ids20, false, 1, 2);
+    let order20: Vec<usize> = (0..20).rev().collect();
+    let Plan::Many(req20) = plan(&view_for(&d20, &board, None), &db, Recall::FULL, &order20) else {
+        panic!("expected Plan::Many for 20 options");
+    };
+
+    let ids40: Vec<u32> = (1..=40).map(|i| 2000 + i).collect();
+    let d40 = select_card_decision(&db, &ids40, false, 1, 2);
+    let order40: Vec<usize> = (0..40).rev().collect();
+    let Plan::Many(req40) = plan(&view_for(&d40, &board, None), &db, Recall::FULL, &order40) else {
+        panic!("expected Plan::Many for 40 options");
+    };
+
+    let bytes20 = serde_json::to_vec(&req20).unwrap().len() as f64;
+    let bytes40 = serde_json::to_vec(&req40).unwrap().len() as f64;
+    assert!(
+        bytes40 < 2.3 * bytes20,
+        "Plan::Many should grow linearly: 20 opts={bytes20} B, 40 opts={bytes40} B (ratio={:.2}x)",
+        bytes40 / bytes20
+    );
+}
+
+#[test]
+fn multi_select_over_64_options_is_skipped() {
+    let cards: Vec<(u32, String, String)> = (1..=80)
+        .map(|i| (3000 + i, format!("Option {i:02}"), String::new()))
+        .collect();
+    let refs: Vec<(u32, &str, &str)> = cards
+        .iter()
+        .map(|(id, n, d)| (*id, n.as_str(), d.as_str()))
+        .collect();
+    let (_dir, db) = make_db(&refs);
+    let board = Board::default();
+
+    // Exactly 64 options is at the question limit and still fits.
+    let ids64: Vec<u32> = (1..=64).map(|i| 3000 + i).collect();
+    let d64 = select_card_decision(&db, &ids64, false, 1, 2);
+    let order64: Vec<usize> = (0..64).collect();
+    let Plan::Many(req64) = plan(&view_for(&d64, &board, None), &db, Recall::FULL, &order64) else {
+        panic!("expected Plan::Many for 64 options");
+    };
+    assert_eq!(MAX_QUESTIONS_PER_REQUEST, 64);
+    assert_eq!(req64.questions.len(), MAX_QUESTIONS_PER_REQUEST);
+
+    // 65 and 80 options exceed MAX_QUESTIONS_PER_REQUEST (64) -> Plan::Skip.
+    for count in [65usize, 80] {
+        let ids: Vec<u32> = (1..=count as u32).map(|i| 3000 + i).collect();
+        let d = select_card_decision(&db, &ids, false, 1, 2);
+        let order: Vec<usize> = (0..count).collect();
+        let planned = plan(&view_for(&d, &board, None), &db, Recall::FULL, &order);
+        assert!(
+            matches!(planned, Plan::Skip),
+            "expected Plan::Skip for {count} multi-select options, got {planned:?}"
+        );
+    }
+}
+
+#[test]
+fn fits_limits_uses_calibrated_per_question_token_bound() {
+    let (_dir, db) = make_db(&[(100, "Very Long Archetype Card Name", "Short text")]);
+    let d = select_card_decision(&db, &[100, 100], false, 1, 1);
+
+    // ~2,200 cards in hand (~70 KB): under bytes/3 (~23k <= 30k) it would slip past
+    // QUESTION_TOKEN_LIMIT, but under the calibrated worst_case_tokens (~35k > 30k)
+    // it must be rejected (and since hand is non-memory, it falls back to Plan::Skip).
+    let mut big_hand_board = Board::default();
+    big_hand_board.players[0].hand = vec![Some(card(100, 0, false)); 2_200];
+    let st = state(&view_for(&d, &big_hand_board, None), &db, Recall::FULL);
+    let state_bytes = serde_json::to_vec(&st).unwrap().len() as u64;
+    assert!(
+        state_bytes.div_ceil(3) < 30_000 && state_bytes.div_ceil(2) > 30_000,
+        "test setup should sit between bytes/3 and bytes/2 of 30k (state_bytes={state_bytes})"
+    );
+    assert!(matches!(
+        plan(
+            &view_for(&d, &big_hand_board, None),
+            &db,
+            Recall::FULL,
+            &[0, 1]
+        ),
+        Plan::Skip
+    ));
 }
 
 #[test]
@@ -509,6 +624,12 @@ fn every_request_fits_limits() {
         let order: Vec<usize> = (0..decision.options.len()).collect();
         let v = view_for(&decision, &board, Some("Select the card(s) to activate"));
         let check_req = |req: &JevRequest| {
+            assert!(
+                req.questions.len() <= MAX_QUESTIONS_PER_REQUEST,
+                "{}: questions.len()={} > {MAX_QUESTIONS_PER_REQUEST}",
+                path.display(),
+                req.questions.len()
+            );
             let total = worst_case_tokens(req);
             assert!(
                 total < 64_000,

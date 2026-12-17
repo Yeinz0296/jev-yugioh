@@ -166,13 +166,20 @@ struct RawUsage {
     input_tokens: u64,
 }
 
+/// Builds the exact JSON HTTP body sent to Jev's `/v1/systemone` endpoint
+/// (including `"model"`). Shared between [`HttpJev`] and [`super::worst_case_tokens`]
+/// so wire formatting and token estimation cannot drift.
+pub fn wire_body(req: &JevRequest) -> Value {
+    json!({
+        "model": MODEL,
+        "state": req.state,
+        "questions": req.questions,
+    })
+}
+
 impl<T: Transport> JevApi for HttpJev<T> {
     fn ask(&mut self, req: &JevRequest) -> Result<JevResponse> {
-        let body = json!({
-            "model": MODEL,
-            "state": req.state,
-            "questions": req.questions,
-        });
+        let body = wire_body(req);
         for attempt in 0..MAX_ATTEMPTS {
             let (status, retry_after, text) = self.transport.send(&body)?;
             if (200..=299).contains(&status) {

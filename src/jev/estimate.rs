@@ -1,9 +1,9 @@
 use super::USD_PER_INPUT_TOKEN;
 
-/// About 94 non-forced decisions per greedy Meta Deck Duel (~47 per side), plus
-/// margin for multi-pick/chunked decisions that can take 2 calls. Update from
-/// real logs once Jev Duels have run.
-pub const EST_CALLS_PER_SIDE: u64 = 50;
+/// Estimated Jev calls per Jev side in one Meta Deck Duel. Calibrated from the
+/// 2026-12-17 smoke duel (102 Jev calls on one side). Update from multi-duel logs
+/// as more Jev Duels run.
+pub const EST_CALLS_PER_SIDE: u64 = 100;
 
 /// Estimated input tokens per Jev call. Update from real logs once Jev Duels have run.
 pub const EST_TOKENS_PER_CALL: u64 = 2_500;

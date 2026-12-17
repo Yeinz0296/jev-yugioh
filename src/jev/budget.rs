@@ -1,4 +1,4 @@
-use super::{JevApi, JevRequest, JevResponse, USD_PER_INPUT_TOKEN};
+use super::{wire_body, JevApi, JevRequest, JevResponse, USD_PER_INPUT_TOKEN};
 use anyhow::{bail, Result};
 use std::sync::{Arc, Mutex};
 
@@ -34,10 +34,25 @@ impl Budget {
     }
 }
 
-/// Conservative upper bound on input tokens: serialized request bytes / 3, rounded up.
+/// Worst-case token bound parameters calibrated against the 102 smoke-duel Jev calls
+/// (0 of 102 calls above the bound; actual/bound = 0.60–0.79, specifically 0.597–0.792):
+/// `body_bytes.div_ceil(2) + 400 + 100 * questions`.
+const WORST_CASE_BYTES_PER_TOKEN: u64 = 2;
+const WORST_CASE_FIXED_TOKENS: u64 = 400;
+const WORST_CASE_PER_QUESTION_TOKENS: u64 = 100;
+
+/// Conservative upper bound on Jev input tokens for the exact HTTP body sent by
+/// [`super::HttpJev`] (including `"model"`), calibrated against the 102 smoke-duel
+/// calls (0 of 102 above the bound; actual/bound 0.60–0.79).
 pub fn worst_case_tokens(req: &JevRequest) -> u64 {
-    let bytes = serde_json::to_vec(req).map_or(usize::MAX, |v| v.len());
-    (bytes as u64).div_ceil(3)
+    let Ok(bytes) = serde_json::to_vec(&wire_body(req)).map(|v| v.len() as u64) else {
+        return u64::MAX;
+    };
+    let questions = req.questions.len() as u64;
+    bytes
+        .div_ceil(WORST_CASE_BYTES_PER_TOKEN)
+        .saturating_add(WORST_CASE_FIXED_TOKENS)
+        .saturating_add(WORST_CASE_PER_QUESTION_TOKENS.saturating_mul(questions))
 }
 
 /// Wraps any `JevApi` and refuses any call whose worst-case cost would cross `budget`.

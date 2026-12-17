@@ -1,7 +1,7 @@
 use jev_yugioh::jev::estimate::{duel_cost_usd, EST_CALLS_PER_SIDE, EST_TOKENS_PER_CALL};
 use jev_yugioh::jev::{
-    worst_case_tokens, Budget, BudgetedJev, FakeJev, HttpJev, JevApi, JevRequest, JevResponse,
-    MODEL, USD_PER_INPUT_TOKEN,
+    wire_body, worst_case_tokens, Budget, BudgetedJev, FakeJev, HttpJev, JevApi, JevRequest,
+    JevResponse, MODEL, USD_PER_INPUT_TOKEN,
 };
 use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
@@ -121,12 +121,12 @@ fn budget_refuses_call_that_could_cross_cap() {
     })]);
     let mut jev = BudgetedJev::new(fake, budget.clone());
 
-    // Build a request whose serialized length is ~3,600 bytes -> ~1,200 worst-case tokens.
+    // Build a request whose wire body exceeds ~3,600 bytes -> >2,200 worst-case tokens.
     let req = JevRequest {
         state: json!({"pad": "a".repeat(3600)}),
         questions: Map::new(),
     };
-    assert!(worst_case_tokens(&req) >= 1_200);
+    assert!(worst_case_tokens(&req) >= 2_200);
 
     let err = jev.ask(&req).unwrap_err().to_string();
     assert!(err.contains("spend cap"), "{err}");
@@ -177,8 +177,105 @@ fn fake_jev_from_jsonl_and_repeats_last() {
 }
 
 #[test]
+fn worst_case_tokens_counts_model_and_question_count() {
+    let captured_len = |req: &JevRequest| -> usize {
+        let seen = Arc::new(Mutex::new(None));
+        let seen_cb = seen.clone();
+        let expected_body = wire_body(req);
+        let mut client = HttpJev::with_transport("sk-test", move |body: &Value| {
+            assert_eq!(body, &expected_body);
+            assert_eq!(body["model"], MODEL);
+            *seen_cb.lock().unwrap() = Some(serde_json::to_vec(body).unwrap().len());
+            Ok((200, None, ok_body(1)))
+        });
+        client.ask(req).unwrap();
+        let len = seen.lock().unwrap().expect("transport called");
+        len
+    };
+
+    // 0 questions: `{"model":"jev-1.14.0","state":{},"questions":{}}` = 48 bytes
+    let req0 = JevRequest {
+        state: json!({}),
+        questions: Map::new(),
+    };
+    let wire0 = captured_len(&req0);
+    let raw0 = serde_json::to_vec(&req0).unwrap().len();
+    assert!(wire0 > raw0, "wire body must include model field");
+    assert_eq!(wire0, 48);
+    assert_eq!(worst_case_tokens(&req0), 424);
+
+    // 1 question: `{"model":"jev-1.14.0","state":{},"questions":{"q":{}}}` = 54 bytes
+    let mut q1 = Map::new();
+    q1.insert("q".into(), json!({}));
+    let req1 = JevRequest {
+        state: json!({}),
+        questions: q1,
+    };
+    assert_eq!(captured_len(&req1), 54);
+    assert_eq!(worst_case_tokens(&req1), 527);
+
+    // 2 questions: `{"model":"jev-1.14.0","state":{},"questions":{"q0":{},"q1":{}}}` = 63 bytes
+    let mut q2 = Map::new();
+    q2.insert("q0".into(), json!({}));
+    q2.insert("q1".into(), json!({}));
+    let req2 = JevRequest {
+        state: json!({}),
+        questions: q2,
+    };
+    assert_eq!(captured_len(&req2), 63);
+    assert_eq!(worst_case_tokens(&req2), 632);
+}
+
+#[test]
+fn worst_case_tokens_bounds_all_smoke_test_calls() {
+    let fixture = include_str!("fixtures/smoke_token_calls.csv");
+    let mut checked = 0usize;
+    for line in fixture.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(',').collect();
+        assert_eq!(parts.len(), 3, "bad fixture row: {trimmed}");
+        let body_bytes: usize = parts[0].parse().unwrap();
+        let num_questions: usize = parts[1].parse().unwrap();
+        let actual_tokens: u64 = parts[2].parse().unwrap();
+
+        let mut questions = Map::new();
+        for i in 0..num_questions {
+            questions.insert(format!("q{i}"), json!(0));
+        }
+        let base_body = json!({
+            "model": MODEL,
+            "state": {"pad": ""},
+            "questions": &questions,
+        });
+        let base_len = serde_json::to_vec(&base_body).unwrap().len();
+        assert!(
+            body_bytes >= base_len,
+            "fixture body_bytes={body_bytes} < base_len={base_len}"
+        );
+        let req = JevRequest {
+            state: json!({"pad": "a".repeat(body_bytes - base_len)}),
+            questions,
+        };
+        let actual_wire_len = serde_json::to_vec(&wire_body(&req)).unwrap().len();
+        assert_eq!(actual_wire_len, body_bytes);
+
+        let bound = worst_case_tokens(&req);
+        assert!(
+            bound >= actual_tokens,
+            "smoke call #{checked} ({body_bytes} B, {num_questions} q): worst_case_tokens={bound} < actual={actual_tokens}"
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 102);
+}
+
+#[test]
 fn estimate_duel_cost_scales_with_jev_sides() {
-    assert_eq!(EST_CALLS_PER_SIDE, 50);
+    assert_eq!(EST_CALLS_PER_SIDE, 100);
+    assert_eq!(EST_TOKENS_PER_CALL, 2_500);
     assert_eq!(duel_cost_usd(0), 0.0);
     let one = (EST_CALLS_PER_SIDE * EST_TOKENS_PER_CALL) as f64 * USD_PER_INPUT_TOKEN;
     assert!((duel_cost_usd(1) - one).abs() < 1e-12);

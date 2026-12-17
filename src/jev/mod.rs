@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub use budget::{worst_case_tokens, Budget, BudgetedJev};
-pub use client::{HttpJev, ReqwestTransport, Transport};
+pub use client::{wire_body, HttpJev, ReqwestTransport, Transport};
 pub use fake::FakeJev;
 
 pub const MODEL: &str = "jev-1.14.0";

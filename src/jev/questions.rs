@@ -15,6 +15,9 @@ use std::collections::BTreeMap;
 /// Maximum criteria entries allowed in one Jev Choice question.
 pub const MAX_CHOICE_OPTIONS: usize = 255;
 
+/// Maximum questions allowed in a single Jev request (Laya limit).
+pub const MAX_QUESTIONS_PER_REQUEST: usize = 64;
+
 /// Synthetic last Choice key added when an optional single-pick has `min == 0`.
 pub const DO_NOTHING_KEY: &str = "Do nothing";
 
@@ -32,7 +35,8 @@ const DO_NOTHING_NOTE: &str = "Skip or cancel this optional selection";
 const CHOICE_QUESTION_TEMPLATE: &str =
     "You are {you} in a Yu-Gi-Oh duel. Which option is the best play right now?";
 const NOUL_QUESTION_TEMPLATE: &str = "Should you choose {label} as part of this selection?";
-const NOUL_SELECT_TEMPLATE: &str = "choose between {min} and {max} of the listed options";
+const NOUL_SELECT_TEMPLATE: &str =
+    "choose between {min} and {max} of the options in `selection_options`";
 
 /// Short clarifying descriptions attached to control actions in Choice criteria.
 /// All other options carry `null` descriptions.
@@ -380,26 +384,24 @@ fn choice_question(view: &DecisionView<'_>, indices: &[usize], include_do_nothin
 }
 
 fn fits_limits(req: &JevRequest) -> bool {
-    if worst_case_tokens(req) > REQUEST_TOKEN_LIMIT {
+    if req.questions.len() > MAX_QUESTIONS_PER_REQUEST {
         return false;
     }
-    let Some(state_bytes) = serde_json::to_vec(&req.state).ok().map(|v| v.len()) else {
+    let total = worst_case_tokens(req);
+    if total > REQUEST_TOKEN_LIMIT {
         return false;
-    };
-    // Exact JSON overhead of `{"state":<S>,"questions":{<K>:<V>}}` is 26 bytes.
-    const ENVELOPE_BYTES: usize = 26;
+    }
+    if req.questions.len() == 1 {
+        return total <= QUESTION_TOKEN_LIMIT;
+    }
     for (qid, qval) in &req.questions {
-        let Ok(k_bytes) = serde_json::to_vec(qid) else {
-            return false;
+        let mut single_q = Map::new();
+        single_q.insert(qid.clone(), qval.clone());
+        let single = JevRequest {
+            state: req.state.clone(),
+            questions: single_q,
         };
-        let Ok(v_bytes) = serde_json::to_vec(qval) else {
-            return false;
-        };
-        let single_bytes = state_bytes
-            .saturating_add(k_bytes.len())
-            .saturating_add(v_bytes.len())
-            .saturating_add(ENVELOPE_BYTES);
-        if (single_bytes as u64).div_ceil(3) > QUESTION_TOKEN_LIMIT {
+        if worst_case_tokens(&single) > QUESTION_TOKEN_LIMIT {
             return false;
         }
     }
@@ -422,7 +424,7 @@ fn build_plan(view: &DecisionView<'_>, db: &CardDb, recall: Recall, order: &[usi
         return Plan::Skip;
     }
 
-    let st = state(view, db, recall);
+    let mut st = state(view, db, recall);
 
     if view.decision.max > 1 {
         let mut questions = Map::new();
@@ -434,6 +436,9 @@ fn build_plan(view: &DecisionView<'_>, db: &CardDb, recall: Recall, order: &[usi
             .iter()
             .map(|&idx| view.decision.options[idx].label.as_str())
             .collect();
+        if let Value::Object(ref mut map) = st {
+            map.insert("selection_options".into(), json!(options));
+        }
         for &idx in order {
             let opt = &view.decision.options[idx];
             let question = NOUL_QUESTION_TEMPLATE.replace("{label}", &opt.label);
@@ -445,7 +450,6 @@ fn build_plan(view: &DecisionView<'_>, db: &CardDb, recall: Recall, order: &[usi
                         "question": question,
                         "focus": focus,
                         "select": select,
-                        "options": options,
                     },
                 }),
             );
@@ -485,9 +489,9 @@ fn build_plan(view: &DecisionView<'_>, db: &CardDb, recall: Recall, order: &[usi
 }
 
 /// Plans how to ask Jev about `view`, ordering options according to `order`.
-/// Enforces conservative token limits (60k per request, 30k per question): if
-/// exceeded, drops memory sections (`Recall` all false); if still too large,
-/// returns [`Plan::Skip`].
+/// Enforces [`MAX_QUESTIONS_PER_REQUEST`] (64) and conservative token limits
+/// (60k per request, 30k per question): if exceeded, drops memory sections
+/// (`Recall` all false); if still over any limit, returns [`Plan::Skip`].
 pub fn plan(view: &DecisionView<'_>, db: &CardDb, recall: Recall, order: &[usize]) -> Plan {
     let built = build_plan(view, db, recall, order);
     if plan_request(&built).is_none_or(fits_limits) {
