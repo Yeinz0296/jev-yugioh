@@ -19,6 +19,10 @@ pub const MAX_CHOICE_OPTIONS: usize = 255;
 /// Maximum questions allowed in a single Jev request (Laya limit).
 pub const MAX_QUESTIONS_PER_REQUEST: usize = 64;
 
+/// Maximum Noul questions sent in a single Jev request. Multi-selects with more
+/// than this many options use the two-call shortlist-then-score plan.
+pub const MAX_NOULS_PER_REQUEST: usize = 20;
+
 /// Synthetic last Choice key added when an optional single-pick has `min == 0`.
 pub const DO_NOTHING_KEY: &str = "Do nothing";
 
@@ -114,7 +118,7 @@ pub enum ScoredOptions {
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueryResult {
     pub scored: ScoredOptions,
-    /// `"one" | "chunked" | "many" | "skip"`.
+    /// `"one" | "chunked" | "many" | "many_shortlist" | "skip"`.
     pub plan: &'static str,
     pub calls: Vec<JevCallRecord>,
     pub total_tokens: u64,
@@ -128,6 +132,10 @@ enum Plan {
         chunks: Vec<Vec<usize>>,
     },
     Many(JevRequest),
+    ManyShortlist {
+        first: JevRequest,
+        chunks: Vec<Vec<usize>>,
+    },
     Skip,
 }
 
@@ -446,8 +454,48 @@ fn fits_limits(req: &JevRequest) -> bool {
 fn plan_request(p: &Plan) -> Option<&JevRequest> {
     match p {
         Plan::One(req) | Plan::Many(req) => Some(req),
-        Plan::Chunked { first, .. } => Some(first),
+        Plan::Chunked { first, .. } | Plan::ManyShortlist { first, .. } => Some(first),
         Plan::Skip => None,
+    }
+}
+
+fn build_noul_request(
+    view: &DecisionView<'_>,
+    db: &CardDb,
+    recall: Recall,
+    indices: &[usize],
+) -> JevRequest {
+    let mut st = state(view, db, recall);
+    let mut questions = Map::new();
+    let focus = focus_text(view);
+    let select = NOUL_SELECT_TEMPLATE
+        .replace("{min}", &view.decision.min.to_string())
+        .replace("{max}", &view.decision.max.to_string());
+    let options: Vec<&str> = indices
+        .iter()
+        .map(|&idx| view.decision.options[idx].label.as_str())
+        .collect();
+    if let Value::Object(ref mut map) = st {
+        map.insert("selection_options".into(), json!(options));
+    }
+    for &idx in indices {
+        let opt = &view.decision.options[idx];
+        let question = NOUL_QUESTION_TEMPLATE.replace("{label}", &opt.label);
+        questions.insert(
+            format!("o{idx}"),
+            json!({
+                "type": "noul",
+                "instructions": {
+                    "question": question,
+                    "focus": focus,
+                    "select": select,
+                },
+            }),
+        );
+    }
+    JevRequest {
+        state: st,
+        questions,
     }
 }
 
@@ -459,42 +507,34 @@ fn build_plan(view: &DecisionView<'_>, db: &CardDb, recall: Recall, order: &[usi
         return Plan::Skip;
     }
 
-    let mut st = state(view, db, recall);
-
     if view.decision.max > 1 {
-        let mut questions = Map::new();
-        let focus = focus_text(view);
-        let select = NOUL_SELECT_TEMPLATE
-            .replace("{min}", &view.decision.min.to_string())
-            .replace("{max}", &view.decision.max.to_string());
-        let options: Vec<&str> = order
-            .iter()
-            .map(|&idx| view.decision.options[idx].label.as_str())
+        if order.len() <= MAX_NOULS_PER_REQUEST {
+            return Plan::Many(build_noul_request(view, db, recall, order));
+        }
+        // Fallback when `min` exceeds the shortlist cap: a 20-option shortlist can
+        // never satisfy `min`, so skip Jev with zero calls (GreedyPilot fallback).
+        if view.decision.min > MAX_NOULS_PER_REQUEST {
+            return Plan::Skip;
+        }
+        let st = state(view, db, recall);
+        let chunks: Vec<Vec<usize>> = order
+            .chunks(MAX_NOULS_PER_REQUEST)
+            .map(|c| c.to_vec())
             .collect();
-        if let Value::Object(ref mut map) = st {
-            map.insert("selection_options".into(), json!(options));
+        let mut questions = Map::new();
+        for (ci, chunk) in chunks.iter().enumerate() {
+            questions.insert(format!("pick{ci}"), choice_question(view, chunk, false));
         }
-        for &idx in order {
-            let opt = &view.decision.options[idx];
-            let question = NOUL_QUESTION_TEMPLATE.replace("{label}", &opt.label);
-            questions.insert(
-                format!("o{idx}"),
-                json!({
-                    "type": "noul",
-                    "instructions": {
-                        "question": question,
-                        "focus": focus,
-                        "select": select,
-                    },
-                }),
-            );
-        }
-        return Plan::Many(JevRequest {
-            state: st,
-            questions,
-        });
+        return Plan::ManyShortlist {
+            first: JevRequest {
+                state: st,
+                questions,
+            },
+            chunks,
+        };
     }
 
+    let st = state(view, db, recall);
     let optional = view.decision.min == 0;
     let total_entries = order.len() + usize::from(optional);
     if total_entries <= MAX_CHOICE_OPTIONS {
@@ -632,6 +672,81 @@ fn finish_chunked_with<A: JevApi + ?Sized>(
     })
 }
 
+fn select_shortlist(ranked_chunks: &[Vec<usize>], min: usize) -> Vec<usize> {
+    if ranked_chunks.is_empty() {
+        return Vec::new();
+    }
+    let per_chunk = MAX_NOULS_PER_REQUEST.div_ceil(ranked_chunks.len());
+    let mut taken = vec![0usize; ranked_chunks.len()];
+    let mut shortlist = Vec::with_capacity(MAX_NOULS_PER_REQUEST);
+
+    for (ci, ranked) in ranked_chunks.iter().enumerate() {
+        let remaining_cap = MAX_NOULS_PER_REQUEST.saturating_sub(shortlist.len());
+        let take = per_chunk.min(ranked.len()).min(remaining_cap);
+        shortlist.extend_from_slice(&ranked[..take]);
+        taken[ci] = take;
+        if shortlist.len() >= MAX_NOULS_PER_REQUEST {
+            break;
+        }
+    }
+
+    // Fallback when a short tail chunk leaves the pass-1 shortlist below `min`:
+    // top up round-robin from chunks with remaining options until `min` is met.
+    let target = min.min(MAX_NOULS_PER_REQUEST);
+    while shortlist.len() < target {
+        let mut added_any = false;
+        for (ci, ranked) in ranked_chunks.iter().enumerate() {
+            if shortlist.len() >= target {
+                break;
+            }
+            if taken[ci] < ranked.len() {
+                shortlist.push(ranked[taken[ci]]);
+                taken[ci] += 1;
+                added_any = true;
+            }
+        }
+        if !added_any {
+            break;
+        }
+    }
+
+    shortlist
+}
+
+fn finish_many_shortlist_with<A: JevApi + ?Sized>(
+    api: &mut A,
+    call1: JevCallRecord,
+    build_second: impl Fn(Recall) -> JevRequest,
+    effective_recall: Recall,
+    shortlist: &[usize],
+    total_options: usize,
+) -> Result<QueryResult> {
+    let tokens1 = call1.response.input_tokens;
+    let Some((second, _)) = fit_with_recall(build_second, effective_recall) else {
+        return Ok(QueryResult {
+            scored: ScoredOptions::Skipped,
+            plan: "skip",
+            calls: vec![call1],
+            total_tokens: tokens1,
+        });
+    };
+    let resp2 = api.ask(&second)?;
+    let total_tokens = tokens1.saturating_add(resp2.input_tokens);
+    let probs = noul_probs_for(&resp2, shortlist, total_options)?;
+    Ok(QueryResult {
+        scored: ScoredOptions::Multi { probs },
+        plan: "many_shortlist",
+        calls: vec![
+            call1,
+            JevCallRecord {
+                request: second,
+                response: resp2,
+            },
+        ],
+        total_tokens,
+    })
+}
+
 /// Plans, enforces [`MAX_QUESTIONS_PER_REQUEST`] (64) and token size limits on
 /// every request, executes 0..N calls via `api`, parses probabilities, and
 /// records every request/response exchange.
@@ -709,6 +824,30 @@ pub fn query_decision<A: JevApi + ?Sized>(
                 total_tokens,
             })
         }
+        Plan::ManyShortlist { first, chunks } => {
+            let resp1 = api.ask(&first)?;
+            let mut ranked_chunks = Vec::with_capacity(chunks.len());
+            for (ci, chunk) in chunks.iter().enumerate() {
+                let ckeys = choice_keys(view, chunk, false);
+                let cprobs = choice_probs(&resp1, &format!("pick{ci}"), &ckeys)?;
+                let mut positions: Vec<usize> = (0..chunk.len()).collect();
+                positions.sort_by(|&a, &b| cprobs[b].total_cmp(&cprobs[a]).then_with(|| a.cmp(&b)));
+                ranked_chunks.push(positions.into_iter().map(|pos| chunk[pos]).collect());
+            }
+            let shortlist = select_shortlist(&ranked_chunks, view.decision.min);
+            let call1 = JevCallRecord {
+                request: first,
+                response: resp1,
+            };
+            finish_many_shortlist_with(
+                api,
+                call1,
+                |r| build_noul_request(view, db, r, &shortlist),
+                effective_recall,
+                &shortlist,
+                view.decision.options.len(),
+            )
+        }
     }
 }
 
@@ -746,9 +885,16 @@ pub fn choice_probs(resp: &JevResponse, id: &str, keys: &[String]) -> Result<Vec
 
 /// Extracts Noul probabilities for `"o0"`..`"o{n-1}"`.
 pub fn noul_probs(resp: &JevResponse, n: usize) -> Result<Vec<f64>> {
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let id = format!("o{i}");
+    let indices: Vec<usize> = (0..n).collect();
+    noul_probs_for(resp, &indices, n)
+}
+
+/// Extracts Noul probabilities for `"o{idx}"` for each `idx` in `indices` into a
+/// vector of length `total_options`, leaving non-shortlisted indices at `0.0`.
+fn noul_probs_for(resp: &JevResponse, indices: &[usize], total_options: usize) -> Result<Vec<f64>> {
+    let mut out = vec![0.0; total_options];
+    for &idx in indices {
+        let id = format!("o{idx}");
         let Some(ans) = resp.answers.get(&id) else {
             bail!("missing Jev noul answer '{id}'");
         };
@@ -758,7 +904,7 @@ pub fn noul_probs(resp: &JevResponse, n: usize) -> Result<Vec<f64>> {
         if !p.is_finite() {
             bail!("non-finite 'noul' value in Jev answer '{id}'");
         }
-        out.push(p.clamp(0.0, 1.0));
+        out[idx] = p.clamp(0.0, 1.0);
     }
     Ok(out)
 }
@@ -855,6 +1001,47 @@ mod tests {
         assert!(
             fake.requests().is_empty(),
             "oversized Call 2 must never be sent to JevApi"
+        );
+    }
+
+    #[test]
+    fn shortlist_call_2_over_limits_is_skipped_without_sending() {
+        let call1 = JevCallRecord {
+            request: JevRequest {
+                state: json!({}),
+                questions: Map::new(),
+            },
+            response: JevResponse {
+                answers: Map::new(),
+                input_tokens: 555,
+            },
+        };
+        let huge_blob = "x".repeat(80_000);
+        let mut fake = FakeJev::new(vec![]);
+        let res = finish_many_shortlist_with(
+            &mut fake,
+            call1,
+            |_| JevRequest {
+                state: json!({"huge": huge_blob}),
+                questions: {
+                    let mut q = Map::new();
+                    q.insert("o0".into(), json!({"type": "noul"}));
+                    q
+                },
+            },
+            Recall::FULL,
+            &[0, 1],
+            40,
+        )
+        .unwrap();
+
+        assert_eq!(res.scored, ScoredOptions::Skipped);
+        assert_eq!(res.plan, "skip");
+        assert_eq!(res.calls.len(), 1);
+        assert_eq!(res.total_tokens, 555);
+        assert!(
+            fake.requests().is_empty(),
+            "oversized shortlist Call 2 must never be sent to JevApi"
         );
     }
 }

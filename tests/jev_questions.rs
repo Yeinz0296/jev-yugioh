@@ -8,7 +8,7 @@ use jev_yugioh::engine::labels;
 use jev_yugioh::engine::{DuelSetup, EngineDuel, RawMessage};
 use jev_yugioh::jev::questions::{
     choice_probs, noul_probs, phase_name, query_decision, state, Recall, ScoredOptions,
-    DO_NOTHING_KEY, MAX_QUESTIONS_PER_REQUEST,
+    DO_NOTHING_KEY, MAX_NOULS_PER_REQUEST, MAX_QUESTIONS_PER_REQUEST,
 };
 use jev_yugioh::jev::{worst_case_tokens, FakeJev, JevApi, JevRequest, JevResponse};
 use jev_yugioh::pilot::{DecisionView, GreedyPilot, Pilot};
@@ -600,7 +600,7 @@ fn multi_pick_is_one_noul_per_option() {
 
 #[test]
 fn many_plan_request_bytes_grow_linearly() {
-    let cards: Vec<(u32, String, String)> = (1..=40)
+    let cards: Vec<(u32, String, String)> = (1..=20)
         .map(|i| (2000 + i, format!("Monster Card {i:02}"), String::new()))
         .collect();
     let refs: Vec<(u32, &str, &str)> = cards
@@ -610,6 +610,19 @@ fn many_plan_request_bytes_grow_linearly() {
     let (_dir, db) = make_db(&refs);
     let board = Board::default();
     let mut echo = EchoJev;
+
+    let ids10: Vec<u32> = (1..=10).map(|i| 2000 + i).collect();
+    let d10 = select_card_decision(&db, &ids10, false, 1, 2);
+    let order10: Vec<usize> = (0..10).rev().collect();
+    let res10 = query_decision(
+        &mut echo,
+        &view_for(&d10, &board, None),
+        &db,
+        Recall::FULL,
+        &order10,
+    )
+    .unwrap();
+    assert_eq!(res10.plan, "many");
 
     let ids20: Vec<u32> = (1..=20).map(|i| 2000 + i).collect();
     let d20 = select_card_decision(&db, &ids20, false, 1, 2);
@@ -624,32 +637,20 @@ fn many_plan_request_bytes_grow_linearly() {
     .unwrap();
     assert_eq!(res20.plan, "many");
 
-    let ids40: Vec<u32> = (1..=40).map(|i| 2000 + i).collect();
-    let d40 = select_card_decision(&db, &ids40, false, 1, 2);
-    let order40: Vec<usize> = (0..40).rev().collect();
-    let res40 = query_decision(
-        &mut echo,
-        &view_for(&d40, &board, None),
-        &db,
-        Recall::FULL,
-        &order40,
-    )
-    .unwrap();
-    assert_eq!(res40.plan, "many");
-
+    let bytes10 = serde_json::to_vec(&res10.calls[0].request).unwrap().len() as f64;
     let bytes20 = serde_json::to_vec(&res20.calls[0].request).unwrap().len() as f64;
-    let bytes40 = serde_json::to_vec(&res40.calls[0].request).unwrap().len() as f64;
     assert!(
-        bytes40 < 2.3 * bytes20,
-        "Plan::Many should grow linearly: 20 opts={bytes20} B, 40 opts={bytes40} B (ratio={:.2}x)",
-        bytes40 / bytes20
+        bytes20 < 2.3 * bytes10,
+        "Plan::Many should grow linearly: 10 opts={bytes10} B, 20 opts={bytes20} B (ratio={:.2}x)",
+        bytes20 / bytes10
     );
 }
 
 #[test]
-fn multi_select_over_64_options_is_skipped() {
-    let cards: Vec<(u32, String, String)> = (1..=80)
-        .map(|i| (3000 + i, format!("Option {i:02}"), String::new()))
+fn multi_select_at_or_below_20_stays_single_noul_call() {
+    assert_eq!(MAX_NOULS_PER_REQUEST, 20);
+    let cards: Vec<(u32, String, String)> = (1..=20)
+        .map(|i| (2100 + i, format!("Small Option {i:02}"), String::new()))
         .collect();
     let refs: Vec<(u32, &str, &str)> = cards
         .iter()
@@ -657,46 +658,348 @@ fn multi_select_over_64_options_is_skipped() {
         .collect();
     let (_dir, db) = make_db(&refs);
     let board = Board::default();
-    let mut echo = EchoJev;
+    let ids: Vec<u32> = (1..=20).map(|i| 2100 + i).collect();
+    let d = select_card_decision(&db, &ids, false, 1, 2);
+    let order: Vec<usize> = (0..20).collect();
 
-    // Exactly 64 options is at the question limit and still fits.
-    let ids64: Vec<u32> = (1..=64).map(|i| 3000 + i).collect();
-    let d64 = select_card_decision(&db, &ids64, false, 1, 2);
-    let order64: Vec<usize> = (0..64).collect();
-    let res64 = query_decision(
+    let mut echo = EchoJev;
+    let res = query_decision(
         &mut echo,
-        &view_for(&d64, &board, None),
+        &view_for(&d, &board, None),
         &db,
         Recall::FULL,
-        &order64,
+        &order,
     )
     .unwrap();
-    assert_eq!(res64.plan, "many");
-    assert_eq!(MAX_QUESTIONS_PER_REQUEST, 64);
+    assert_eq!(res.plan, "many");
+    assert_eq!(res.calls.len(), 1);
+    assert_eq!(res.calls[0].request.questions.len(), 20);
     assert_eq!(
-        res64.calls[0].request.questions.len(),
-        MAX_QUESTIONS_PER_REQUEST
+        res.calls[0].request.state["selection_options"]
+            .as_array()
+            .unwrap()
+            .len(),
+        20
+    );
+    match res.scored {
+        ScoredOptions::Multi { probs } => assert_eq!(probs.len(), 20),
+        other => panic!("expected ScoredOptions::Multi, got {other:?}"),
+    }
+}
+
+#[test]
+fn multi_select_over_20_shortlists_then_scores() {
+    let cards: Vec<(u32, String, String)> = (1..=48)
+        .map(|i| (2200 + i, format!("Grave Card {i:02}"), String::new()))
+        .collect();
+    let refs: Vec<(u32, &str, &str)> = cards
+        .iter()
+        .map(|(id, n, d)| (*id, n.as_str(), d.as_str()))
+        .collect();
+    let (_dir, db) = make_db(&refs);
+    let board = Board::default();
+    let ids: Vec<u32> = (1..=48).map(|i| 2200 + i).collect();
+    let d = select_card_decision(&db, &ids, false, 1, 2);
+    let order: Vec<usize> = (0..48).collect();
+
+    // 3 chunks: 0..20, 20..40, 40..48. ceil(20/3) = 7 -> 7 + 7 + 6 = 20 total.
+    let expected_c0 = [19usize, 18, 17, 16, 15, 14, 13];
+    let expected_c1 = [39usize, 38, 37, 36, 35, 34, 33];
+    let expected_c2 = [47usize, 46, 45, 44, 43, 42];
+    let mut expected_shortlist = Vec::new();
+    expected_shortlist.extend_from_slice(&expected_c0);
+    expected_shortlist.extend_from_slice(&expected_c1);
+    expected_shortlist.extend_from_slice(&expected_c2);
+    assert_eq!(expected_shortlist.len(), 20);
+
+    let chunk_answer = |ranked_top: &[usize], range: std::ops::Range<usize>| {
+        let mut prob_map = Map::new();
+        for idx in range {
+            let p = match ranked_top.iter().position(|&x| x == idx) {
+                Some(pos) => 0.20 - (pos as f64) * 0.01,
+                None => 0.001,
+            };
+            prob_map.insert(d.options[idx].label.clone(), json!(p));
+        }
+        json!({
+            "type": "choice",
+            "choice": d.options[ranked_top[0]].label,
+            "probabilities": Value::Object(prob_map),
+        })
+    };
+    let mut answers1 = Map::new();
+    answers1.insert("pick0".into(), chunk_answer(&expected_c0, 0..20));
+    answers1.insert("pick1".into(), chunk_answer(&expected_c1, 20..40));
+    answers1.insert("pick2".into(), chunk_answer(&expected_c2, 40..48));
+    let resp1 = JevResponse {
+        answers: answers1,
+        input_tokens: 1500,
+    };
+
+    let mut answers2 = Map::new();
+    for &idx in &expected_shortlist {
+        let p = match idx {
+            19 => 0.9,
+            39 => 0.8,
+            _ => 0.3,
+        };
+        answers2.insert(format!("o{idx}"), json!({"type": "noul", "noul": p}));
+    }
+    let resp2 = JevResponse {
+        answers: answers2,
+        input_tokens: 1100,
+    };
+
+    let mut fake = FakeJev::new(vec![Ok(resp1), Ok(resp2)]);
+    let res = query_decision(
+        &mut fake,
+        &view_for(&d, &board, Some("Return cards to Deck")),
+        &db,
+        Recall::FULL,
+        &order,
+    )
+    .unwrap();
+
+    assert_eq!(res.plan, "many_shortlist");
+    assert_eq!(res.calls.len(), 2);
+    assert_eq!(res.total_tokens, 2600);
+
+    // Call 1: 3 Choice chunks of sizes 20, 20, 8 in one request.
+    let call1 = &res.calls[0].request;
+    assert_eq!(call1.questions.len(), 3);
+    assert!(call1.state.get("selection_options").is_none());
+    assert_eq!(
+        call1.questions["pick0"]["criteria"]
+            .as_object()
+            .unwrap()
+            .len(),
+        20
+    );
+    assert_eq!(
+        call1.questions["pick1"]["criteria"]
+            .as_object()
+            .unwrap()
+            .len(),
+        20
+    );
+    assert_eq!(
+        call1.questions["pick2"]["criteria"]
+            .as_object()
+            .unwrap()
+            .len(),
+        8
     );
 
-    // 65 and 80 options exceed MAX_QUESTIONS_PER_REQUEST (64) -> Skipped with 0 calls.
-    for count in [65usize, 80] {
-        let ids: Vec<u32> = (1..=count as u32).map(|i| 3000 + i).collect();
-        let d = select_card_decision(&db, &ids, false, 1, 2);
-        let order: Vec<usize> = (0..count).collect();
-        let mut fake = FakeJev::new(vec![]);
-        let res = query_decision(
-            &mut fake,
-            &view_for(&d, &board, None),
-            &db,
-            Recall::FULL,
-            &order,
-        )
-        .unwrap();
-        assert_eq!(res.scored, ScoredOptions::Skipped);
-        assert_eq!(res.plan, "skip");
-        assert!(res.calls.is_empty());
-        assert_eq!(res.total_tokens, 0);
-        assert!(fake.requests().is_empty());
+    // Call 2: 20 Noul questions for the shortlisted options, labels once in state.
+    let call2 = &res.calls[1].request;
+    assert_eq!(call2.questions.len(), 20);
+    let expected_labels: Vec<&str> = expected_shortlist
+        .iter()
+        .map(|&i| d.options[i].label.as_str())
+        .collect();
+    let state_labels: Vec<&str> = call2.state["selection_options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(state_labels, expected_labels);
+    for &idx in &expected_shortlist {
+        let q = &call2.questions[&format!("o{idx}")];
+        assert_eq!(q["type"], "noul");
+        assert!(q["instructions"].get("options").is_none());
+    }
+
+    let ScoredOptions::Multi { probs } = res.scored else {
+        panic!("expected ScoredOptions::Multi");
+    };
+    assert_eq!(probs.len(), 48);
+    assert_eq!(probs[19], 0.9);
+    assert_eq!(probs[39], 0.8);
+    for (idx, &p) in probs.iter().enumerate() {
+        if expected_shortlist.contains(&idx) {
+            assert!(p > 0.0, "shortlisted option {idx} should be scored");
+        } else {
+            assert_eq!(p, 0.0, "unshortlisted option {idx} must have prob 0.0");
+        }
+    }
+}
+
+#[test]
+fn multi_select_shortlist_tops_up_when_tail_chunk_leaves_shortlist_below_min() {
+    let cards: Vec<(u32, String, String)> = (1..=41)
+        .map(|i| (2300 + i, format!("Tail Card {i:02}"), String::new()))
+        .collect();
+    let refs: Vec<(u32, &str, &str)> = cards
+        .iter()
+        .map(|(id, n, d)| (*id, n.as_str(), d.as_str()))
+        .collect();
+    let (_dir, db) = make_db(&refs);
+    let board = Board::default();
+    let ids: Vec<u32> = (1..=41).map(|i| 2300 + i).collect();
+    // 41 options -> chunks of 20, 20, 1; ceil(20/3) = 7 -> pass 1 yields 7+7+1 = 15 < min (18).
+    let d = select_card_decision(&db, &ids, false, 18, 20);
+    let order: Vec<usize> = (0..41).collect();
+
+    let mut echo = EchoJev;
+    let res = query_decision(
+        &mut echo,
+        &view_for(&d, &board, None),
+        &db,
+        Recall::FULL,
+        &order,
+    )
+    .unwrap();
+    assert_eq!(res.plan, "many_shortlist");
+    assert_eq!(res.calls.len(), 2);
+    assert_eq!(res.calls[1].request.questions.len(), 18);
+    assert_eq!(
+        res.calls[1].request.state["selection_options"]
+            .as_array()
+            .unwrap()
+            .len(),
+        18
+    );
+    let ScoredOptions::Multi { probs } = res.scored else {
+        panic!("expected ScoredOptions::Multi");
+    };
+    assert_eq!(probs.len(), 41);
+    assert_eq!(probs.iter().filter(|&&p| p > 0.0).count(), 18);
+}
+
+#[test]
+fn multi_select_with_min_over_20_skips_with_zero_calls() {
+    let cards: Vec<(u32, String, String)> = (1..=40)
+        .map(|i| (2400 + i, format!("Min Card {i:02}"), String::new()))
+        .collect();
+    let refs: Vec<(u32, &str, &str)> = cards
+        .iter()
+        .map(|(id, n, d)| (*id, n.as_str(), d.as_str()))
+        .collect();
+    let (_dir, db) = make_db(&refs);
+    let board = Board::default();
+    let ids: Vec<u32> = (1..=40).map(|i| 2400 + i).collect();
+    let d = select_card_decision(&db, &ids, false, 25, 30);
+    let order: Vec<usize> = (0..40).collect();
+
+    let mut fake = FakeJev::new(vec![]);
+    let res = query_decision(
+        &mut fake,
+        &view_for(&d, &board, None),
+        &db,
+        Recall::FULL,
+        &order,
+    )
+    .unwrap();
+    assert_eq!(res.scored, ScoredOptions::Skipped);
+    assert_eq!(res.plan, "skip");
+    assert!(res.calls.is_empty());
+    assert_eq!(res.total_tokens, 0);
+    assert!(fake.requests().is_empty());
+}
+
+#[test]
+fn multi_select_over_64_chunks_skips_with_zero_calls() {
+    // 80 options -> 4 chunks of 20 (well below 64 questions), so shortlist-then-score succeeds.
+    let cards80: Vec<(u32, String, String)> = (1..=80)
+        .map(|i| (3000 + i, format!("Option {i:02}"), String::new()))
+        .collect();
+    let refs80: Vec<(u32, &str, &str)> = cards80
+        .iter()
+        .map(|(id, n, d)| (*id, n.as_str(), d.as_str()))
+        .collect();
+    let (_dir80, db80) = make_db(&refs80);
+    let board = Board::default();
+    let ids80: Vec<u32> = (1..=80).map(|i| 3000 + i).collect();
+    let d80 = select_card_decision(&db80, &ids80, false, 1, 2);
+    let order80: Vec<usize> = (0..80).collect();
+
+    let mut echo = EchoJev;
+    let res80 = query_decision(
+        &mut echo,
+        &view_for(&d80, &board, None),
+        &db80,
+        Recall::FULL,
+        &order80,
+    )
+    .unwrap();
+    assert_eq!(res80.plan, "many_shortlist");
+    assert_eq!(res80.calls.len(), 2);
+    assert_eq!(res80.calls[0].request.questions.len(), 4);
+    assert_eq!(res80.calls[1].request.questions.len(), 20);
+
+    // 1,281 options -> 65 chunks > MAX_QUESTIONS_PER_REQUEST (64) -> Skipped with 0 calls.
+    assert_eq!(MAX_QUESTIONS_PER_REQUEST, 64);
+    let (_dir1, db1) = make_db(&[(3900, "Repeated", "")]);
+    let ids1281 = vec![3900u32; 1_281];
+    let d1281 = select_card_decision(&db1, &ids1281, false, 1, 2);
+    let order1281: Vec<usize> = (0..1_281).collect();
+    let mut fake = FakeJev::new(vec![]);
+    let res1281 = query_decision(
+        &mut fake,
+        &view_for(&d1281, &board, None),
+        &db1,
+        Recall::FULL,
+        &order1281,
+    )
+    .unwrap();
+    assert_eq!(res1281.scored, ScoredOptions::Skipped);
+    assert_eq!(res1281.plan, "skip");
+    assert!(res1281.calls.is_empty());
+    assert_eq!(res1281.total_tokens, 0);
+    assert!(fake.requests().is_empty());
+}
+
+#[test]
+fn multi_select_shortlist_enforces_size_guard_on_call_2() {
+    let cards: Vec<(u32, String, String)> = (1..=48)
+        .map(|i| {
+            (
+                2500 + i,
+                format!("Very Long Archetype Card Name {i:02}"),
+                String::new(),
+            )
+        })
+        .collect();
+    let refs: Vec<(u32, &str, &str)> = cards
+        .iter()
+        .map(|(id, n, d)| (*id, n.as_str(), d.as_str()))
+        .collect();
+    let (_dir, db) = make_db(&refs);
+    let ids: Vec<u32> = (1..=48).map(|i| 2500 + i).collect();
+    let d = select_card_decision(&db, &ids, false, 1, 2);
+    let order: Vec<usize> = (0..48).collect();
+
+    // Huge graveyard pushes Call 1 past QUESTION_TOKEN_LIMIT under Recall::FULL;
+    // dropping memory makes both Call 1 and Call 2 fit, and Call 2 inherits EMPTY_RECALL.
+    let mut big_grave_board = Board::default();
+    big_grave_board.players[0].grave = vec![Some(card(2501, 0, true)); 4_000];
+    let full_st = state(&view_for(&d, &big_grave_board, None), &db, Recall::FULL);
+    assert!(
+        serde_json::to_vec(&full_st).unwrap().len() / 2 > 30_000,
+        "test setup must exceed QUESTION_TOKEN_LIMIT under Recall::FULL"
+    );
+
+    let mut echo = EchoJev;
+    let res = query_decision(
+        &mut echo,
+        &view_for(&d, &big_grave_board, None),
+        &db,
+        Recall::FULL,
+        &order,
+    )
+    .unwrap();
+    assert_eq!(res.plan, "many_shortlist");
+    assert_eq!(res.calls.len(), 2);
+    for (ci, call) in res.calls.iter().enumerate() {
+        assert!(
+            call.request.state.get("your_graveyard").is_none(),
+            "call {ci} should keep memory dropped"
+        );
+        assert!(
+            worst_case_tokens(&call.request) <= 60_000,
+            "call {ci} exceeded request limit"
+        );
     }
 }
 

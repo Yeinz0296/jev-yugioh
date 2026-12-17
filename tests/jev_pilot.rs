@@ -766,3 +766,134 @@ fn refactor_preserves_picks_and_duel_log_bytes() {
         String::from_utf8_lossy(golden),
     );
 }
+
+#[test]
+fn large_multi_select_uses_two_calls_and_respects_min_max() {
+    let cards: Vec<(u32, String, String)> = (1..=48)
+        .map(|i| (4000 + i, format!("GY Card {i:02}"), String::new()))
+        .collect();
+    let refs: Vec<(u32, &str, &str)> = cards
+        .iter()
+        .map(|(id, n, d)| (*id, n.as_str(), d.as_str()))
+        .collect();
+    let (_dir, db) = make_db(&refs);
+    let board = Board::default();
+    let ids: Vec<u32> = (1..=48).map(|i| 4000 + i).collect();
+    let d = select_card_decision(&db, &ids, false, 1, 2);
+
+    // Put high Choice probabilities on options 5 and 30 across all three chunks so
+    // both survive the shortlist regardless of shuffle order.
+    let label_a = d.options[5].label.clone();
+    let label_b = d.options[30].label.clone();
+    let mut answers1 = Map::new();
+    for qid in ["pick0", "pick1", "pick2"] {
+        answers1.insert(
+            qid.to_string(),
+            json!({
+                "type": "choice",
+                "choice": label_a,
+                "probabilities": {
+                    label_a.clone(): 0.5,
+                    label_b.clone(): 0.4,
+                },
+            }),
+        );
+    }
+    let resp1 = JevResponse {
+        answers: answers1,
+        input_tokens: 1400,
+    };
+
+    // Provide Noul answers for all 48 keys so whichever 20 are shortlisted get scored;
+    // only indices 5 (0.9) and 30 (0.8) are above 0.5.
+    let mut answers2 = Map::new();
+    for i in 0..48usize {
+        let p = match i {
+            5 => 0.9,
+            30 => 0.8,
+            _ => 0.2,
+        };
+        answers2.insert(format!("o{i}"), json!({"type": "noul", "noul": p}));
+    }
+    let resp2 = JevResponse {
+        answers: answers2,
+        input_tokens: 950,
+    };
+
+    let fake = FakeJev::new(vec![Ok(resp1), Ok(resp2)]);
+    let mut pilot = JevPilot::new(fake, &db, PilotProfile::sharp(), 7);
+    let choice = pilot.decide(&view_for(&d, &board)).unwrap();
+
+    assert_eq!(choice.picks, vec![5, 30]);
+    assert!(d.encode(&choice.picks).is_ok());
+    assert_eq!(pilot.api().requests().len(), 2);
+    let note = choice.note.unwrap();
+    assert_eq!(note["calls"], 2);
+    assert_eq!(note["tokens"], 2350);
+    assert_eq!(note["fallback"], false);
+    assert_eq!(note["skipped"], false);
+}
+
+#[test]
+fn large_multi_select_select_sum_falls_back_to_greedy() {
+    let cards: Vec<(u32, String, String)> = (0..25)
+        .map(|i| (100 + i as u32, format!("Level Card {i:02}"), String::new()))
+        .collect();
+    let refs: Vec<(u32, &str, &str)> = cards
+        .iter()
+        .map(|(id, n, d)| (*id, n.as_str(), d.as_str()))
+        .collect();
+    let (_dir, db) = make_db(&refs);
+    let board = Board::default();
+    // Exact sum = 8 with 1..=2 cards; options 0 and 1 have value 4 (only legal pair),
+    // options 2..25 have value 3.
+    let mut params = vec![3u32; 25];
+    params[0] = 4;
+    params[1] = 4;
+    let d = select_sum_exact_decision(&db, 8, 1, 2, &params);
+
+    // Call 1 gives uniform Choice probs; Call 2 gives all value-3 options 0.9 and
+    // options 0 & 1 get 0.05, so top-ranked prefixes [x, y] sum to 6 != 8 -> GreedyPilot fallback.
+    let mut answers1 = Map::new();
+    for qid in ["pick0", "pick1"] {
+        let mut probs = Map::new();
+        for (i, opt) in d.options.iter().enumerate() {
+            probs.insert(opt.label.clone(), json!(if i < 2 { 0.001 } else { 0.1 }));
+        }
+        answers1.insert(
+            qid.to_string(),
+            json!({
+                "type": "choice",
+                "choice": d.options[2].label,
+                "probabilities": Value::Object(probs),
+            }),
+        );
+    }
+    let resp1 = JevResponse {
+        answers: answers1,
+        input_tokens: 700,
+    };
+    let mut answers2 = Map::new();
+    for i in 0..25usize {
+        answers2.insert(
+            format!("o{i}"),
+            json!({"type": "noul", "noul": if i < 2 { 0.05 } else { 0.9 }}),
+        );
+    }
+    let resp2 = JevResponse {
+        answers: answers2,
+        input_tokens: 600,
+    };
+
+    let fake = FakeJev::new(vec![Ok(resp1), Ok(resp2)]);
+    let mut pilot = JevPilot::new(fake, &db, PilotProfile::sharp(), 3);
+    let choice = pilot.decide(&view_for(&d, &board)).unwrap();
+
+    assert!(d.encode(&choice.picks).is_ok());
+    assert_eq!(choice.picks, vec![0, 1]);
+    let note = choice.note.unwrap();
+    assert_eq!(note["calls"], 2);
+    assert_eq!(note["tokens"], 1300);
+    assert_eq!(note["fallback"], true);
+    assert_eq!(note["skipped"], false);
+}
