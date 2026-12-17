@@ -12,7 +12,7 @@ use jev_yugioh::engine::ThreadedEngine;
 use jev_yugioh::jev::{
     estimate, Budget, BudgetedJev, FakeJev, HttpJev, JevApi, JevRequest, JevResponse, MODEL,
 };
-use jev_yugioh::pilot::{GreedyPilot, JevPilot, Pilot, PilotProfile};
+use jev_yugioh::pilot::{teacher_log_path, GreedyPilot, JevPilot, Pilot, PilotProfile, TeacherLog};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -97,6 +97,9 @@ struct DuelArgs {
     /// Print the estimated USD cost for this Duel and exit 0 without playing
     #[arg(long)]
     estimate: bool,
+    /// Write per-side Teacher Logs of exact Jev requests and full answers alongside the Duel log
+    #[arg(long)]
+    teacher_log: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -226,6 +229,10 @@ fn duel(args: DuelArgs) -> Result<i32> {
             bail!("--cap must be a non-negative finite USD amount");
         }
     }
+    let jev_sides = pilot_kinds.iter().filter(|&&k| k == PilotKind::Jev).count();
+    if args.teacher_log && jev_sides == 0 {
+        bail!("--teacher-log requires at least one Jev Pilot");
+    }
 
     let decks = [load_deck(&args.first)?, load_deck(&args.second)?];
     let db = Arc::new(CardDb::open_dir(&args.data).context("opening the card database")?);
@@ -260,7 +267,6 @@ fn duel(args: DuelArgs) -> Result<i32> {
         return Ok(1);
     }
 
-    let jev_sides = pilot_kinds.iter().filter(|&&k| k == PilotKind::Jev).count();
     let est = estimate::duel_cost_usd(jev_sides);
 
     if args.estimate {
@@ -302,6 +308,18 @@ fn duel(args: DuelArgs) -> Result<i32> {
         fs::create_dir_all(dir)?;
     }
 
+    let mut teacher_logs: [Option<TeacherLog<File>>; 2] = [None, None];
+    if args.teacher_log {
+        for (side, slot) in teacher_logs.iter_mut().enumerate() {
+            if pilot_kinds[side] == PilotKind::Jev {
+                let path = teacher_log_path(&log_path, side as u8);
+                let file =
+                    File::create(&path).with_context(|| format!("creating {}", path.display()))?;
+                *slot = Some(TeacherLog::start(file, args.seed));
+            }
+        }
+    }
+
     let make_pilot = |side: usize| -> Box<dyn Pilot + '_> {
         match pilot_kinds[side] {
             PilotKind::Greedy => Box::new(GreedyPilot::new(&db)),
@@ -309,7 +327,11 @@ fn duel(args: DuelArgs) -> Result<i32> {
                 let (api, budget, _) = jev_state.as_ref().expect("jev state");
                 let budgeted = BudgetedJev::new(SharedJev(Arc::clone(api)), Arc::clone(budget));
                 let side_seed = args.seed ^ 0x9E37_79B9u64.wrapping_mul((side as u64) + 1);
-                Box::new(JevPilot::new(budgeted, &db, profile.clone(), side_seed))
+                let mut pilot = JevPilot::new(budgeted, &db, profile.clone(), side_seed);
+                if let Some(log) = &teacher_logs[side] {
+                    pilot = pilot.with_teacher_sink(log.sink());
+                }
+                Box::new(pilot)
             }
         }
     };
@@ -348,6 +370,9 @@ fn duel(args: DuelArgs) -> Result<i32> {
         args.seed,
     );
     let (result, _) = play_duel_with_engine(engine, &db, known, [&mut *p0, &mut *p1], record)?;
+    for log in teacher_logs.into_iter().flatten() {
+        log.finish(&result)?;
+    }
 
     let spend = jev_state.as_ref().map(|(_, budget, cap)| {
         let spent = budget.lock().unwrap_or_else(|e| e.into_inner()).spent_usd();

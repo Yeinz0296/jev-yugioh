@@ -3,10 +3,12 @@
 mod greedy;
 mod jev;
 mod profile;
+mod teacher;
 
 pub use greedy::GreedyPilot;
 pub use jev::JevPilot;
 pub use profile::PilotProfile;
+pub use teacher::{teacher_log_path, TeacherExchange, TeacherLog, TeacherSink};
 
 use crate::engine::board::Board;
 use crate::engine::decision::Decision;

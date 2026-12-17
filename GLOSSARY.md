@@ -40,6 +40,10 @@ _Avoid_: Loop, runner, state machine
 The single-writer, end-once JSONL chronicle of one **Duel** (CLI metadata, start, every Decision, and one ending line), owning turn and decision counts.
 _Avoid_: Transcript, log writer, audit trail
 
+**Teacher Log**:
+An opt-in, per-side JSONL file written alongside the **Duel Record** holding exact Jev wire requests and full answers for every Jev Decision in a **Duel** (plus one ending line), used for distilling Laya from Jev.
+_Avoid_: Training dump, distillation log, Jev trace
+
 **Pilot**:
 Whatever makes the in-duel decisions for one side of a **Duel**. A **Build**'s win rate is only measured in **Duels** where both sides have the same **Pilot**.
 _Avoid_: Player, bot, agent, AI

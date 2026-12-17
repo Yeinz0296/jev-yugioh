@@ -1,6 +1,6 @@
 //! A Pilot backed by TypeSafe's Jev API, shaped by a [`PilotProfile`].
 
-use super::{Choice, DecisionView, GreedyPilot, Pilot, PilotProfile};
+use super::{Choice, DecisionView, GreedyPilot, Pilot, PilotProfile, TeacherExchange, TeacherSink};
 use crate::data::cards::CardDb;
 use crate::engine::decision::Decision;
 use crate::jev::questions::{self, Recall, ScoredOptions, DO_NOTHING_KEY};
@@ -23,6 +23,7 @@ pub struct JevPilot<'a, A: JevApi> {
     db: &'a CardDb,
     profile: PilotProfile,
     rng: ChaCha8Rng,
+    teacher: Option<TeacherSink>,
 }
 
 impl<'a, A: JevApi> JevPilot<'a, A> {
@@ -32,7 +33,13 @@ impl<'a, A: JevApi> JevPilot<'a, A> {
             db,
             profile,
             rng: ChaCha8Rng::seed_from_u64(seed),
+            teacher: None,
         }
+    }
+
+    pub fn with_teacher_sink(mut self, sink: TeacherSink) -> Self {
+        self.teacher = Some(sink);
+        self
     }
 
     pub fn api(&self) -> &A {
@@ -309,6 +316,30 @@ impl<A: JevApi> Pilot for JevPilot<'_, A> {
         } else {
             None
         };
+
+        if let Some(sink) = &self.teacher {
+            let option_labels: Vec<String> = view
+                .decision
+                .options
+                .iter()
+                .map(|o| o.label.clone())
+                .collect();
+            sink.record(&TeacherExchange {
+                player: view.me,
+                turn: view.turn,
+                phase: questions::phase_name(view.phase),
+                kind: view.decision.kind,
+                prompt: view.prompt,
+                options: &option_labels,
+                order: &order,
+                recall,
+                forgot: &forgot,
+                plan: query.plan,
+                calls: &query.calls,
+                picks: &outcome.picks,
+                effect,
+            })?;
+        }
 
         let note = json!({
             "profile": self.profile.name,
