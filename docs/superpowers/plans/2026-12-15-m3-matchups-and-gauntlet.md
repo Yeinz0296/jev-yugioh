@@ -15,7 +15,9 @@
 **Progress:**
 - M2 merged into `main`.
 - Step 1 done (`dc4dc3a`): calibrated worst case, 64-question cap, options once in state.
-- Step 2 (this plan): Task 1 (`query_decision` refactor), Task 2 (shortlist-then-score for >20-option multi-selects), Task 3 (Teacher Log).
+- Step 2 done (2026-12-17, merged to `main`): Task 1 `96fa60b` (`query_decision` refactor), Task 2 `dbfbd63` (shortlist-then-score for >20-option multi-selects), Task 3 `b201197` (Teacher Log).
+- Next: Step 3 = architecture-review Candidates 1 and 3 (see "Notes for later M3 tasks"), then the Matchup and Gauntlet features.
+- Known Teacher Log gaps (small, for later): the exchange's `recall` is the rolled Recall, not the one left after the size guard (the exact `state` sent is in each call's `request`); a Chunked or shortlist decision whose second call is skipped after the first call ran writes no exchange line, so that paid call is not recorded.
 
 **Why distillation / Teacher Log comes early in M3:** the user decided (2026-12-15) to fine-tune Laya, an open Jev-compatible model, by **distillation from Jev**, then play Jev vs Laya with the same deck. Every Jev Duel played from M3 on must therefore be able to produce training data holding exact wire requests and full answers (not just the Duel Record's top 5 probabilities). Laya docs: ai-lab brain `central/reference/laya/laya-docs.md`.
 
@@ -102,10 +104,10 @@ Move all multi-call planning, execution, effective-recall tracking, size-guard e
   pub fn phase_name(phase: u32) -> &'static str;
   ```
 
-- [ ] **Step 1: Pin current Duel log bytes with a characterization test in `tests/jev_pilot.rs`**
+- [x] **Step 1: Pin current Duel log bytes with a characterization test in `tests/jev_pilot.rs`**
   Add `refactor_preserves_picks_and_duel_log_bytes` in `tests/jev_pilot.rs` driving `play_duel_with_engine` over `ScriptedEngine` + `FakeJev` + `DuelRecord<Vec<u8>>` with `PilotProfile::casual()` and fixed seed across all four current decision paths (`One`, optional `One`, `Chunked` >255 options, `Many` <=20 options, and `Skip` via `RockPaperScissors`). Run it on the unmodified code once to confirm the exact golden picks and Duel log bytes match pre-refactor output verbatim.
 
-- [ ] **Step 2: Write the failing `query_decision` tests in `tests/jev_questions.rs`**
+- [x] **Step 2: Write the failing `query_decision` tests in `tests/jev_questions.rs`**
   Replace the `Plan`/`plan`/`final_request` assertions in `tests/jev_questions.rs` with `query_decision(&mut fake, ...)` tests:
   - `one_plan_uses_labels_in_given_order`: asserts `res.plan == "one"`, `res.calls.len() == 1`, criteria key order equals `order`, `ScoredOptions::Choice { indices, probs, optional: false }`.
   - `optional_pick_adds_do_nothing`: asserts `DO_NOTHING_KEY` is the trailing criteria key and `ScoredOptions::Choice { optional: true, probs.len() == 3, .. }`.
@@ -115,11 +117,11 @@ Move all multi-call planning, execution, effective-recall tracking, size-guard e
   - `sort_is_skipped`: asserts `SortCard`, `SortChain`, and `RockPaperScissors` return `ScoredOptions::Skipped` with 0 `calls`.
   - `every_request_fits_limits`: uses an offline `EchoJev` double returning uniform Choice/Noul answers so `query_decision` runs every call on every fixture in `tests/fixtures/decisions/*.bin` and asserts limits on every `call.request`.
 
-- [ ] **Step 3: Run `cargo test --test jev_questions` to verify it fails**
+- [x] **Step 3: Run `cargo test --test jev_questions` to verify it fails**
   Run: `cargo test --test jev_questions`
   Expected: FAIL to compile (`query_decision`, `QueryResult`, `ScoredOptions`, `JevCallRecord` not found).
 
-- [ ] **Step 4: Implement `query_decision` in `src/jev/questions.rs` and refactor `src/pilot/jev.rs`**
+- [x] **Step 4: Implement `query_decision` in `src/jev/questions.rs` and refactor `src/pilot/jev.rs`**
   - In `src/jev/questions.rs`:
     - Add `#[derive(Serialize)]` to `Recall`, make `phase_name` `pub`, define `JevCallRecord`, `ScoredOptions`, `QueryResult`, and `query_decision`.
     - Track `effective_recall` directly when `fits_limits` drops `Recall` to `EMPTY_RECALL` (no state-key sniffing).
@@ -133,14 +135,14 @@ Move all multi-call planning, execution, effective-recall tracking, size-guard e
     - Apply `error_rate`, compute `effect`, build `note` and `Choice` unchanged.
     - Remove unused `Plan`, `MAX_CHOICE_OPTIONS`, `argmax` (or move `argmax` to `questions.rs` if shared) and `JevResponse` imports from `src/pilot/jev.rs`.
 
-- [ ] **Step 5: Verify full suite**
+- [x] **Step 5: Verify full suite**
   Run:
   ```bash
   cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo test --release --workspace -- --ignored --skip live_
   ```
   Expected: clean format, zero clippy warnings, all tests PASS including `refactor_preserves_picks_and_duel_log_bytes` with byte-for-byte identical Duel log output.
 
-- [ ] **Step 6: Commit (when approved / ready to commit)**
+- [x] **Step 6: Commit (when approved / ready to commit)**
   Commit message: `refactor: centralize multi-call Jev execution in questions::query_decision`
 
 ---
@@ -174,7 +176,7 @@ Prevent O(N) Noul fan-out and Laya >20-option accuracy degradation on large mult
      - **Case B (`view.decision.min <= MAX_NOULS_PER_REQUEST`, short tail chunk leaves pass-1 count `< min`, e.g. 41 options in chunks 20/20/1 with `min = 18` -> 7+7+1 = 15):** top up the shortlist round-robin from chunks that still have unselected options (next highest chunk probability in each chunk) until `shortlist.len() == view.decision.min` (always `<= 20`), then proceed to Call 2.
      - **Case C (encoding constraint such as `SelectSum` / `SelectTribute` where shortlisted options cannot encode a legal pick):** `JevPilot::resolve_many` already checks `first_encodable_prefix` and falls back to `GreedyPilot` (`fallback: true`).
 
-- [ ] **Step 1: Write the failing tests in `tests/jev_questions.rs` and `tests/jev_pilot.rs`**
+- [x] **Step 1: Write the failing tests in `tests/jev_questions.rs` and `tests/jev_pilot.rs`**
   In `tests/jev_questions.rs`:
   - `multi_select_at_or_below_20_stays_single_noul_call`: 20 options, `min=1, max=2` -> `plan == "many"`, `calls.len() == 1`, 20 Noul questions, `selection_options` length 20.
   - `multi_select_over_20_shortlists_then_scores`: 48 options (mirroring Turn 19), `min=1, max=2` -> `plan == "many_shortlist"`, `calls.len() == 2`:
@@ -190,25 +192,25 @@ Prevent O(N) Noul fan-out and Laya >20-option accuracy degradation on large mult
   In `tests/jev_pilot.rs`:
   - `large_multi_select_uses_two_calls_and_respects_min_max`: 48 options, `min = 1, max = 2` via `JevPilot::decide` + `FakeJev` -> picks 1..=2 legal shortlisted options, `note["calls"] == 2`, `note["tokens"] == t1 + t2`, `note["fallback"] == false`, `note["skipped"] == false`.
 
-- [ ] **Step 2: Run targeted tests to verify they fail**
+- [x] **Step 2: Run targeted tests to verify they fail**
   Run: `cargo test --test jev_questions --test jev_pilot`
   Expected: FAIL (`MAX_NOULS_PER_REQUEST` undefined and >20-option multi-select still uses 1 Noul call / skips >64).
 
-- [ ] **Step 3: Implement shortlist-then-score in `src/jev/questions.rs`**
+- [x] **Step 3: Implement shortlist-then-score in `src/jev/questions.rs`**
   - Add `pub const MAX_NOULS_PER_REQUEST: usize = 20;`.
   - Extract `build_noul_request(view, db, recall, indices)` shared by small `Many` and Call 2 of `many_shortlist`.
   - Extract `select_shortlist(chunks, ranked_per_chunk, min)` implementing the `ceil(20 / chunks)` quota (capped at 20) plus round-robin top-up to `min`.
   - Extract `noul_probs_for(resp, indices, total_options) -> Result<Vec<f64>>` filling shortlisted indices and leaving others `0.0`.
   - Wire the >20 branch inside `query_decision` with `min > MAX_NOULS_PER_REQUEST` skip fallback and `fits_limits` checks on both Call 1 and Call 2.
 
-- [ ] **Step 4: Verify full suite**
+- [x] **Step 4: Verify full suite**
   Run:
   ```bash
   cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo test --release --workspace -- --ignored --skip live_
   ```
   Expected: clean format, zero clippy warnings, all tests PASS.
 
-- [ ] **Step 5: Commit (when approved / ready to commit)**
+- [x] **Step 5: Commit (when approved / ready to commit)**
   Commit message: `feat: shortlist-then-score multi-selects over 20 options`
 
 ---
@@ -303,7 +305,7 @@ An opt-in, per-side JSONL file recording exact wire requests (`jev::wire_body`) 
   - `ScoredOptions::Skipped`, forced decisions, and decisions whose Jev call errored write no exchange line.
   - CLI: `ygo duel ... --teacher-log` (bool, default false). Writes `<log without .jsonl>.teacher-p<player>.jsonl` for each Jev side; Greedy sides write nothing; `--teacher-log` with no Jev side exits 1 before starting the Duel or creating any log files.
 
-- [ ] **Step 1: Write the failing tests in `tests/teacher_log.rs`**
+- [x] **Step 1: Write the failing tests in `tests/teacher_log.rs`**
   Offline with `FakeJev`, `ScriptedEngine`, `TeacherLog::start(Vec::new(), seed)`, and `assert_cmd` for CLI checks:
   - `no_flag_writes_nothing_and_log_is_unchanged`: same seed with and without `with_teacher_sink` produces byte-for-byte identical Duel log bytes.
   - `exchange_request_is_exactly_what_was_sent`: a recording `JevApi` double captures every `JevRequest`; each logged `calls[i].request` equals `jev::wire_body(&captured[i])`.
@@ -320,25 +322,25 @@ An opt-in, per-side JSONL file recording exact wire requests (`jev::wire_body`) 
   - `flag_without_jev_side_is_error_exit_1`: `ygo duel --pilots greedy,greedy --teacher-log ...` exits 1, mentions `--teacher-log`, and creates neither Duel log nor teacher log files.
   - `cli_teacher_log_writes_per_side_file_with_duel_end` (`#[ignore]` offline with `YGO_FAKE_JEV` + `tests/fixtures/vanilla.ydk`, exercised by `--ignored --skip live_`): runs `ygo duel --pilots jev,greedy --teacher-log --log <dir>/run.jsonl`, verifies `<dir>/run.teacher-p0.jsonl` exists with exchange lines + one `duel_end` matching the Duel log, and `<dir>/run.teacher-p1.jsonl` does not exist.
 
-- [ ] **Step 2: Run `cargo test --test teacher_log` to verify it fails**
+- [x] **Step 2: Run `cargo test --test teacher_log` to verify it fails**
   Run: `cargo test --test teacher_log`
   Expected: FAIL to compile (`TeacherLog`, `TeacherSink`, `with_teacher_sink`, `teacher_log_path` do not exist).
 
-- [ ] **Step 3: Implement `TeacherLog` / `TeacherSink`, wire `JevPilot` and `src/main.rs`, and update `GLOSSARY.md`**
+- [x] **Step 3: Implement `TeacherLog` / `TeacherSink`, wire `JevPilot` and `src/main.rs`, and update `GLOSSARY.md`**
   - Create `src/pilot/teacher.rs` with `TeacherExchange`, `TeacherLog<W>`, `TeacherSink`, `teacher_log_path`, using `LineWriter<W>`, internal `Arc<Mutex<TeacherState<W>>>`, and `crate::jev::wire_body`.
   - Re-export from `src/pilot/mod.rs`.
   - Add `teacher: Option<TeacherSink>` and `with_teacher_sink` to `JevPilot` in `src/pilot/jev.rs`; emit `TeacherExchange` on non-skipped decisions (propagating writer I/O errors via `?`).
   - Wire `--teacher-log` in `src/main.rs`: reject `jev_sides == 0` with exit 1 before starting the Duel or creating files; create `TeacherLog<File>` per Jev side; attach `.sink()` via `with_teacher_sink`; call `.finish(&result)?` after `play_duel_with_engine`.
   - Add **Teacher Log** to `GLOSSARY.md` under `### Play`.
 
-- [ ] **Step 4: Verify full suite**
+- [x] **Step 4: Verify full suite**
   Run:
   ```bash
   cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo test --release --workspace -- --ignored --skip live_
   ```
   Expected: clean format, zero clippy warnings, all tests PASS.
 
-- [ ] **Step 5: Commit (when approved / ready to commit)**
+- [x] **Step 5: Commit (when approved / ready to commit)**
   Commit message: `feat: opt-in Teacher Log of Jev exchanges for Laya distillation`
 
 ---
